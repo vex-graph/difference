@@ -179,12 +179,12 @@ static inline fn Seeder_setStore(SnapshotSeeder *s, SnapshotStore *st)
     (*s).store = st;
 }
 ;;GETTER
-static inline const FileEventWatcher *Seeder_filter(const SnapshotSeeder *s)
+static inline FileEventWatcher Seeder_filter(const SnapshotSeeder *s)
 {
     return (*s).filter;
 }
 ;;SETTER
-static inline fn Seeder_setFilter(SnapshotSeeder *s, const FileEventWatcher *f)
+static inline fn Seeder_setFilter(SnapshotSeeder *s, FileEventWatcher f)
 {
     (*s).filter = f;
 }
@@ -696,7 +696,7 @@ bool SnapshotStore_remove(SnapshotStore *store, string path) {
 
 /** Begins an incremental directory walk for non-blocking TUI snapshot seeding. */
 bool SnapshotSeeder_begin(SnapshotSeeder *seeder, SnapshotStore *store,
-                          string rootDir, const FileEventWatcher *filter) {
+                          string rootDir, FileEventWatcher filter) {
     if (!seeder || !store || !rootDir || !rootDir[0])
         return false;
     memset(seeder, 0, sizeof(*seeder));
@@ -718,7 +718,7 @@ bool SnapshotSeeder_step(SnapshotSeeder *seeder, bytes maxFiles) {
     if (!seeder || !Seeder_active(seeder))
         return false;
     SnapshotStore *store = Seeder_store(seeder);
-    const FileEventWatcher *filter = Seeder_filter(seeder);
+    FileEventWatcher filter = Seeder_filter(seeder);
     SnapshotSeedFrame *stack = Seeder_stackMut(seeder);
     bytes limit = maxFiles > 0u ? maxFiles : 32u;
     bytes processed = 0u;
@@ -764,7 +764,7 @@ bool SnapshotSeeder_step(SnapshotSeeder *seeder, bytes maxFiles) {
         }
         if (!S_ISREG(st.st_mode))
             continue;
-        if (filter && !FileEventWatcher_matchesPath(filter, full, false))
+        if (filter.pointer && !FileEventWatcher_matchesPath(filter, full, false))
             continue;
 
         processed++;
@@ -804,7 +804,7 @@ fn SnapshotSeeder_finish(SnapshotSeeder *seeder) {
 }
 
 /** Seeds the store synchronously with all text file snapshots under rootDir. */
-bool SnapshotStore_seedDir(SnapshotStore *store, string rootDir, const FileEventWatcher *filter) {
+bool SnapshotStore_seedDir(SnapshotStore *store, string rootDir, FileEventWatcher filter) {
     if (!store || !rootDir || !rootDir[0])
         return false;
     SnapshotSeeder seeder;

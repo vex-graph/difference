@@ -332,8 +332,8 @@ i32 main(i32 argc, utf8 **argv) {
     props.ignorePatterns = defaultIgnores;
     props.ignoreCount = sizeof(defaultIgnores) / sizeof(defaultIgnores[0]);
 
-    FileEventWatcher *watcher = FileEventWatcher(resolved, FILE_EVENT_ALL, &props, onWatchEvent, &app);
-    if (!watcher) {
+    FileEventWatcher watcher = FileEventWatcher(resolved, FILE_EVENT_ALL, &props, onWatchEvent, &app);
+    if (!watcher.pointer) {
         fputs("difference: failed to create file watcher\n", stderr);
         if (useTui)
             DifferenceTui_free(&tui);

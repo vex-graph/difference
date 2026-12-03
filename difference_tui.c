@@ -2805,8 +2805,8 @@ fn DifferenceTui_handleKeySeq(DifferenceTui *tui, string seq, bytes len) {
 }
 
 /** Runs the interactive TUI loop with Mode-2048/SIGWINCH instant transactional resize. */
-i32 DifferenceTui_run(DifferenceTui *tui, FileEventWatcher *watcher) {
-    if (!tui || !watcher)
+i32 DifferenceTui_run(DifferenceTui *tui, FileEventWatcher watcher) {
+    if (!tui || !watcher.pointer)
         return 1;
     TerminalCompositor *comp = Tui_compositor(tui);
     if (!comp)

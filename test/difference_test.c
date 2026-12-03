@@ -148,7 +148,7 @@ static fn suite_snapshot() {
 
     SnapshotStore store;
     SnapshotStore_init(&store, 1u << 20);
-    assert(SnapshotStore_seedDir(&store, dir, nullptr));
+    assert(SnapshotStore_seedDir(&store, dir, FileEventWatcher_zero()));
     assert(SnapshotStore_count(&store) == 1u);
     const SnapshotEntry *e = SnapshotStore_find(&store, txtPath);
     assert(e != nullptr && SnapEntry_length(e) == 11u);
@@ -200,7 +200,7 @@ static fn suite_snapshot() {
     SnapshotStore_init(&incStore, 1u << 20);
     assert(SnapshotStore_put(&incStore, txtPath, "live edit\n", 10u));
     SnapshotSeeder seeder;
-    assert(SnapshotSeeder_begin(&seeder, &incStore, dir, nullptr));
+    assert(SnapshotSeeder_begin(&seeder, &incStore, dir, FileEventWatcher_zero()));
     u32 steps = 0u;
     while (SnapshotSeeder_step(&seeder, 1u))
         steps++;

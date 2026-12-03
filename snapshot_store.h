@@ -44,7 +44,7 @@ typedef struct SnapshotSeedFrame {
 
 typedef struct SnapshotSeeder {
     SnapshotStore *store;
-    const FileEventWatcher *filter;
+    FileEventWatcher filter;
     SnapshotSeedFrame stack[SNAPSHOT_SEEDER_MAX_DEPTH];
     bytes depth;
     bool active;
@@ -55,9 +55,9 @@ fn SnapshotStore_free(SnapshotStore *store);
 fn SnapshotStore_setMaxWorkspaceBytes(SnapshotStore *store, bytes maxBytes);
 bytes SnapshotStore_maxWorkspaceBytes(const SnapshotStore *store);
 bytes SnapshotStore_totalDataBytes(const SnapshotStore *store);
-bool SnapshotStore_seedDir(SnapshotStore *store, string rootDir, const FileEventWatcher *filter);
+bool SnapshotStore_seedDir(SnapshotStore *store, string rootDir, FileEventWatcher filter);
 bool SnapshotSeeder_begin(SnapshotSeeder *seeder, SnapshotStore *store,
-                          string rootDir, const FileEventWatcher *filter);
+                          string rootDir, FileEventWatcher filter);
 bool SnapshotSeeder_step(SnapshotSeeder *seeder, bytes maxFiles);
 fn SnapshotSeeder_finish(SnapshotSeeder *seeder);
 const SnapshotEntry *SnapshotStore_find(const SnapshotStore *store, string path);
