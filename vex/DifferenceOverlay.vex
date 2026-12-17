@@ -35,16 +35,20 @@
  * Extends `TerminalComponent` and owns a single `content` child (the main
  * vertical `TerminalPanel`). During `paint`, renders `content` across the full
  * canvas, then overlays either the Shortcuts modal (`mode == 1`) or the
- * interactive Settings modal (`mode == 2`) with a bordered frame and close
- * pill (` x `).
+ * interactive Settings modal (`mode == 2`) with a bordered frame, close pill
+ * (` x `), all 8 settings rows (Collapse mode, Diff layout, Follow tail, Color,
+ * Diff icons, Context lines, Workspace limit, Max edits), and a read-only Vex
+ * runtime version row (`vex 0.2.0`).
  *
  * Memory, Ownership & `#hotcode`:
  * Takes ownership of `content` and releases it inside `close(self)`. All modal
- * pens are created and released within `paint` with zero retained leaks.
+ * pens are created and released within `paint` with zero retained leaks, and
+ * numeric values are painted directly via zero-allocation digit drawing.
  *
  * Scope and Limitations:
- * - Settings modal currently exposes 3 live interactive toggles: Collapse mode,
- *   Diff layout (`AUTO` / `SPLIT` / `UNIFIED`), and Follow tail.
+ * - Settings modal exposes 8 interactive settings (`settingsCursor` `0`..`7`)
+ *   plus a read-only `Vex version` indicator row.
+ * - Stepping numeric fields uses `-`/`+`, `Left`/`Right`, or `Enter`.
  *
  * Example:
  * ```vex
@@ -52,13 +56,19 @@
  * TerminalFrame.setRoot(frame, root);
  * ```
  *
- * @field content        owned primary UI tree painted beneath overlays
- * @field mode           `0` = none, `1` = Shortcuts Help, `2` = Settings
- * @field settingsCursor active row inside Settings modal (`0`..`2`)
- * @field collapseMode   current Collapse mode setting value
- * @field layoutMode     current Diff layout (`0` = AUTO, `1` = UNIFIED, `2` = SPLIT)
- * @field followTail     current Follow tail setting value
- * @field closed         idempotent close guard
+ * @field content          owned primary UI tree painted beneath overlays
+ * @field mode             `0` = none, `1` = Shortcuts Help, `2` = Settings
+ * @field settingsCursor   active row inside Settings modal (`0`..`7`)
+ * @field collapseMode     current Collapse mode setting value
+ * @field layoutMode       current Diff layout (`0` = AUTO, `1` = UNIFIED, `2` = SPLIT)
+ * @field followTail       current Follow tail setting value
+ * @field colorEnabled     current Color setting value
+ * @field diffIcons        current Diff icons setting value
+ * @field contextLines     current Context lines setting value (`0`..`20`)
+ * @field workspaceLimitMb current Workspace limit in MB (`64`..`16384`)
+ * @field maxEdits         current Max edits cap (`16`..`4096`)
+ * @field vexVersion       read-only Vex runtime/compiler version string
+ * @field closed           idempotent close guard
  * @see vex.tui.TerminalComponent
  */
 class DifferenceOverlay : TerminalComponent {
@@ -69,6 +79,12 @@ class DifferenceOverlay : TerminalComponent {
         bool collapseMode,
         u8 layoutMode,
         bool followTail,
+        bool colorEnabled,
+        bool diffIcons,
+        u32 contextLines,
+        u32 workspaceLimitMb,
+        u32 maxEdits,
+        string vexVersion,
         bool closed
     }
 
@@ -88,13 +104,19 @@ class DifferenceOverlay : TerminalComponent {
         self.collapseMode = true;
         self.layoutMode = (u8) 0;
         self.followTail = false;
+        self.colorEnabled = true;
+        self.diffIcons = false;
+        self.contextLines = (u32) 3;
+        self.workspaceLimitMb = (u32) 1024;
+        self.maxEdits = (u32) 1024;
+        self.vexVersion = "vex 0.2.0";
         self.closed = false;
     }
 
     /** @param self overlay handle @return active mode (`0` none, `1` help, `2` settings) */
     u8 getMode(self) { return self.mode; }
 
-    /** @param self overlay handle @return active settings cursor (`0`..`2`) */
+    /** @param self overlay handle @return active settings cursor (`0`..`7`) */
     u8 getSettingsCursor(self) { return self.settingsCursor; }
 
     /**
@@ -109,20 +131,75 @@ class DifferenceOverlay : TerminalComponent {
     }
 
     /**
-     * Updates the Settings modal cursor and reflected toggle states.
+     * Updates the Settings modal cursor and all reflected setting values.
      *
-     * @param self         overlay handle
-     * @param cursor       active item index (`0`..`2`)
-     * @param collapseMode global collapse mode flag
-     * @param layoutMode   diff layout mode (`0`..`2`)
-     * @param followTail   follow-tail flag
+     * @param self             overlay handle
+     * @param cursor           active item index (`0`..`7`)
+     * @param collapseMode     global collapse mode flag
+     * @param layoutMode       diff layout mode (`0`..`2`)
+     * @param followTail       follow-tail flag
+     * @param colorEnabled     color rendering flag
+     * @param diffIcons        diff icons flag
+     * @param contextLines     hunk context line count
+     * @param workspaceLimitMb workspace memory limit in MB
+     * @param maxEdits         maximum retained edit cards
      */
-    fn syncSettings(self, u8 cursor, bool collapseMode, u8 layoutMode, bool followTail) {
+    fn syncSettings(self, u8 cursor, bool collapseMode, u8 layoutMode, bool followTail,
+                    bool colorEnabled, bool diffIcons, u32 contextLines,
+                    u32 workspaceLimitMb, u32 maxEdits) {
         self.settingsCursor = cursor;
         self.collapseMode = collapseMode;
         self.layoutMode = layoutMode;
         self.followTail = followTail;
+        self.colorEnabled = colorEnabled;
+        self.diffIcons = diffIcons;
+        self.contextLines = contextLines;
+        self.workspaceLimitMb = workspaceLimitMb;
+        self.maxEdits = maxEdits;
         self.dirty = true;
+    }
+
+    /**
+     * Returns decimal digit count of `v` (minimum 1).
+     *
+     * @param v non-negative integer
+     * @return digit count
+     */
+    private u32 digitCount(u32 v) {
+        u32 d = (u32) 1;
+        u32 cur = v;
+        while (cur >= (u32) 10) {
+            cur = cur / (u32) 10;
+            d = d + (u32) 1;
+        }
+        return d;
+    }
+
+    /**
+     * Draws a non-negative integer left-to-right starting at `(x, y)`.
+     *
+     * @param canvas target canvas
+     * @param x      starting column
+     * @param y      row
+     * @param num    non-negative value
+     * @param pen    brush
+     * @return column immediately after the last drawn digit
+     */
+    private u32 drawU32(TerminalCanvas canvas, u32 x, u32 y, u32 num, TerminalPen pen) {
+        u32 cx = x;
+        u32 div = (u32) 1;
+        u32 tmp = num;
+        while (tmp >= (u32) 10) {
+            tmp = tmp / (u32) 10;
+            div = div * (u32) 10;
+        }
+        while (div > (u32) 0) {
+            u32 d = (num / div) % (u32) 10;
+            TerminalCanvas.put(canvas, cx, y, (u32) 48 + d, pen);
+            cx = cx + (u32) 1;
+            div = div / (u32) 10;
+        }
+        return cx;
     }
 
     /**
@@ -195,7 +272,7 @@ class DifferenceOverlay : TerminalComponent {
     }
 
     /**
-     * Paints one interactive row in the Settings modal.
+     * Paints one interactive toggle/pill row in the Settings modal.
      *
      * @param canvas root canvas
      * @param mx     modal left
@@ -242,6 +319,73 @@ class DifferenceOverlay : TerminalComponent {
     }
 
     /**
+     * Paints a numeric stepper row (` - ` `value[unit]` ` + `) in the Settings modal.
+     *
+     * @param canvas root canvas
+     * @param mx     modal left
+     * @param mw     modal width
+     * @param ry     row y
+     * @param sel    true when selected
+     * @param label  setting label
+     * @param num    numeric value to display
+     * @param suffix optional unit suffix (e.g. `" MB"` or `""`)
+     */
+    private fn paintStepperRow(TerminalCanvas canvas, u32 mx, u32 mw, u32 ry,
+                               bool sel, string label, u32 num, string suffix) {
+        u32 bg = sel
+            ? TerminalColor.rgb((u8) 38, (u8) 54, (u8) 78)
+            : TerminalColor.rgb((u8) 24, (u8) 30, (u8) 42);
+        TerminalPen rowPen = TerminalPen(
+            TerminalStyle.none(),
+            TerminalColor.rgb((u8) 225, (u8) 232, (u8) 240),
+            bg
+        );
+        TerminalPen dotPen = TerminalPen(
+            TerminalStyle.bold(),
+            TerminalColor.rgb((u8) 121, (u8) 192, (u8) 255),
+            bg
+        );
+        TerminalPen btnPen = TerminalPen(
+            TerminalStyle.bold(),
+            TerminalColor.rgb((u8) 250, (u8) 252, (u8) 255),
+            TerminalColor.rgb((u8) 48, (u8) 92, (u8) 165)
+        );
+        TerminalPen numPen = TerminalPen(
+            TerminalStyle.bold(),
+            TerminalColor.rgb((u8) 245, (u8) 250, (u8) 255),
+            TerminalColor.rgb((u8) 30, (u8) 38, (u8) 52)
+        );
+        if (mw > (u32) 2) {
+            TerminalCanvas.fill(canvas, mx + (u32) 1, ry, mw - (u32) 2, (u32) 1, (u32) 32, rowPen);
+        }
+        TerminalCanvas.put(canvas, mx + (u32) 2, ry, sel ? (u32) 9679 : (u32) 32, dotPen);
+        (fn) TerminalCanvas.text(canvas, mx + (u32) 4, ry, label, rowPen);
+
+        u32 digits = DifferenceOverlay.digitCount(num);
+        u32 sufLen = (u32) suffix.len;
+        u32 midLen = (u32) 1 + digits + sufLen + (u32) 1;
+        u32 totalW = (u32) 3 + midLen + (u32) 3;
+        u32 innerRight = mx + mw - (u32) 2;
+        u32 sx = innerRight > totalW ? innerRight - totalW : mx + (u32) 4;
+
+        (fn) TerminalCanvas.text(canvas, sx, ry, " - ", btnPen);
+        u32 nx = sx + (u32) 3;
+        TerminalCanvas.put(canvas, nx, ry, (u32) 32, numPen);
+        nx = DifferenceOverlay.drawU32(canvas, nx + (u32) 1, ry, num, numPen);
+        if (sufLen > (u32) 0) {
+            (fn) TerminalCanvas.text(canvas, nx, ry, suffix, numPen);
+            nx = nx + sufLen;
+        }
+        TerminalCanvas.put(canvas, nx, ry, (u32) 32, numPen);
+        (fn) TerminalCanvas.text(canvas, nx + (u32) 1, ry, " + ", btnPen);
+
+        deconstruct(rowPen);
+        deconstruct(dotPen);
+        deconstruct(btnPen);
+        deconstruct(numPen);
+    }
+
+    /**
      * Paints the wrapped content tree and, when active, the modal overlay.
      *
      * @param self   overlay handle
@@ -282,8 +426,8 @@ class DifferenceOverlay : TerminalComponent {
             deconstruct(nPen);
             deconstruct(kPen);
         } else if (self.mode == (u8) 2) {
-            u32 mw = w > (u32) 56 ? (u32) 54 : w - (u32) 2;
-            u32 mh = (u32) 9;
+            u32 mw = w > (u32) 62 ? (u32) 60 : w - (u32) 2;
+            u32 mh = h > (u32) 17 ? (u32) 15 : h - (u32) 2;
             u32 mx = (w - mw) / (u32) 2;
             u32 my = (h - mh) / (u32) 2;
             DifferenceOverlay.paintFrame(canvas, mx, my, mw, mh, " Settings ");
@@ -291,6 +435,7 @@ class DifferenceOverlay : TerminalComponent {
             u32 onBg = TerminalColor.rgb((u8) 34, (u8) 120, (u8) 68);
             u32 offBg = TerminalColor.rgb((u8) 56, (u8) 64, (u8) 78);
             u32 blueBg = TerminalColor.rgb((u8) 48, (u8) 92, (u8) 165);
+            u32 verBg = TerminalColor.rgb((u8) 36, (u8) 48, (u8) 70);
 
             DifferenceOverlay.paintSettingRow(canvas, mx, mw, my + (u32) 2,
                 self.settingsCursor == (u8) 0, "Collapse mode",
@@ -306,11 +451,38 @@ class DifferenceOverlay : TerminalComponent {
                 self.settingsCursor == (u8) 2, "Follow tail",
                 self.followTail ? " YES " : " NO ", self.followTail ? onBg : offBg);
 
+            DifferenceOverlay.paintSettingRow(canvas, mx, mw, my + (u32) 5,
+                self.settingsCursor == (u8) 3, "Color",
+                self.colorEnabled ? " YES " : " NO ", self.colorEnabled ? onBg : offBg);
+
+            DifferenceOverlay.paintSettingRow(canvas, mx, mw, my + (u32) 6,
+                self.settingsCursor == (u8) 4, "Diff icons",
+                self.diffIcons ? " YES " : " NO ", self.diffIcons ? onBg : offBg);
+
+            DifferenceOverlay.paintStepperRow(canvas, mx, mw, my + (u32) 7,
+                self.settingsCursor == (u8) 5, "Context lines", self.contextLines, "");
+
+            DifferenceOverlay.paintStepperRow(canvas, mx, mw, my + (u32) 8,
+                self.settingsCursor == (u8) 6, "Workspace limit", self.workspaceLimitMb, " MB");
+
+            DifferenceOverlay.paintStepperRow(canvas, mx, mw, my + (u32) 9,
+                self.settingsCursor == (u8) 7, "Max edits", self.maxEdits, "");
+
+            if (mh >= (u32) 14) {
+                DifferenceOverlay.paintSettingRow(canvas, mx, mw, my + (u32) 11,
+                    false, "Vex version", " vex 0.2.0 ", verBg);
+            }
+
             u32 bg = TerminalColor.rgb((u8) 24, (u8) 30, (u8) 42);
             TerminalPen nPen = TerminalPen(TerminalStyle.none(), TerminalColor.rgb((u8) 165, (u8) 176, (u8) 192), bg);
-            TerminalPen kPen = TerminalPen(TerminalStyle.bold(), TerminalColor.rgb((u8) 121, (u8) 192, (u8) 255),
-                                           TerminalColor.rgb((u8) 34, (u8) 44, (u8) 62));
-            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + mh - (u32) 2, "Toggle: enter   Close:", " esc ", nPen, kPen);
+            TerminalPen kPen = TerminalPen(TerminalStyle.bold(), TerminalColor.rgb((u8) 240, (u8) 246, (u8) 255),
+                                           TerminalColor.rgb((u8) 48, (u8) 58, (u8) 76));
+            u32 fy = my + mh - (u32) 2;
+            (fn) TerminalCanvas.text(canvas, mx + (u32) 2, fy, "Edit/Toggle ", nPen);
+            (fn) TerminalCanvas.text(canvas, mx + (u32) 14, fy, " enter ", kPen);
+            (fn) TerminalCanvas.text(canvas, mx + (u32) 23, fy, "Step ", nPen);
+            (fn) TerminalCanvas.text(canvas, mx + (u32) 28, fy, " -/+ ", kPen);
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, fy, "", " Close  esc ", nPen, kPen);
             deconstruct(nPen);
             deconstruct(kPen);
         }

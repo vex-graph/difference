@@ -60,26 +60,32 @@
  * frees that slice inside `close(self)`.
  *
  * Scope and Limitations:
- * - Pre-populates 18 realistic edit cards with real LCS diffs computed by
+ * - Pre-populates realistic edit cards with real Myers diffs computed by
  *   `DiffEngine` so you can immediately scroll, expand/collapse, toggle layout
- *   modes, and explore Help/Settings modals.
+ *   modes, and explore Help/Settings modals (including all 8 settings and the
+ *   `vex 0.2.0` runtime indicator).
  *
  * Example:
  * ```zsh
  * vexc run /Users/vexgraph/~v/worktree/vex/difference/vex/DifferenceApp.vex
  * ```
  *
- * @field overlay        borrowed root `DifferenceOverlay`
- * @field header         borrowed `DifferenceHeaderBar`
- * @field feed           borrowed `TerminalScrollPanel`
- * @field footer         borrowed `DifferenceFooterBar`
- * @field cards          borrowed slice of `DifferenceCard` handles
- * @field cardCount      number of populated edit cards
- * @field selectedIdx    0-based active cursor row in `cards`
- * @field collapseMode   global collapse mode flag (default true)
- * @field layoutMode     shared diff layout (`0` = AUTO, `1` = UNIFIED, `2` = SPLIT)
- * @field settingsCursor active row in Settings modal (`0`..`2`)
- * @field closed         idempotent close guard
+ * @field overlay          borrowed root `DifferenceOverlay`
+ * @field header           borrowed `DifferenceHeaderBar`
+ * @field feed             borrowed `TerminalScrollPanel`
+ * @field footer           borrowed `DifferenceFooterBar`
+ * @field cards            borrowed slice of `DifferenceCard` handles
+ * @field cardCount        number of populated edit cards
+ * @field selectedIdx      0-based active cursor row in `cards`
+ * @field collapseMode     global collapse mode flag (default true)
+ * @field layoutMode       shared diff layout (`0` = AUTO, `1` = UNIFIED, `2` = SPLIT)
+ * @field colorEnabled     color rendering toggle (default true)
+ * @field diffIcons        diff icons toggle (default false)
+ * @field contextLines     hunk context lines (`0`..`20`, default 3)
+ * @field workspaceLimitMb workspace memory limit in MB (`64`..`16384`, default 1024)
+ * @field maxEdits         max retained edit cards (`16`..`4096`, default 1024)
+ * @field settingsCursor   active row in Settings modal (`0`..`7`)
+ * @field closed           idempotent close guard
  * @see vex.tui.TerminalApp
  * @see vex.tui.TerminalScrollPanel
  * @see difference.vex.DifferenceCard
@@ -95,6 +101,11 @@ class DifferenceApp : TerminalApp {
         bytes selectedIdx,
         bool collapseMode,
         u8 layoutMode,
+        bool colorEnabled,
+        bool diffIcons,
+        u32 contextLines,
+        u32 workspaceLimitMb,
+        u32 maxEdits,
         u8 settingsCursor,
         bool closed
     }
@@ -116,8 +127,33 @@ class DifferenceApp : TerminalApp {
         self.selectedIdx = (bytes) 0;
         self.collapseMode = true;
         self.layoutMode = (u8) 0;
+        self.colorEnabled = true;
+        self.diffIcons = false;
+        self.contextLines = (u32) 3;
+        self.workspaceLimitMb = (u32) 1024;
+        self.maxEdits = (u32) 1024;
         self.settingsCursor = (u8) 0;
         self.closed = false;
+    }
+
+    /**
+     * Pushes all current settings into `self.overlay`.
+     *
+     * @param self app handle
+     */
+    private fn syncOverlaySettings(self) {
+        DifferenceOverlay.syncSettings(
+            self.overlay,
+            self.settingsCursor,
+            self.collapseMode,
+            self.layoutMode,
+            TerminalScrollPanel.isFollowTail(self.feed),
+            self.colorEnabled,
+            self.diffIcons,
+            self.contextLines,
+            self.workspaceLimitMb,
+            self.maxEdits
+        );
     }
 
     /**
@@ -250,8 +286,7 @@ class DifferenceApp : TerminalApp {
                 DifferenceCard.setExpanded(cs[i], !self.collapseMode);
             }
         }
-        DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
-                                       self.layoutMode, TerminalScrollPanel.isFollowTail(self.feed));
+        DifferenceApp.syncOverlaySettings(self);
     }
 
     /**
@@ -269,8 +304,46 @@ class DifferenceApp : TerminalApp {
                 TerminalDiffPanel.setLayoutMode(DifferenceCard.getDiffPanel(cs[i]), next);
             }
         }
-        DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
-                                       self.layoutMode, TerminalScrollPanel.isFollowTail(self.feed));
+        DifferenceApp.syncOverlaySettings(self);
+    }
+
+    /**
+     * Steps the currently selected numeric setting by `dir` (`-1` or `+1`).
+     *
+     * @param self app handle
+     * @param dir  step direction (`-1` decrease, `+1` increase)
+     */
+    private fn stepActiveSetting(self, i32 dir) {
+        if (self.settingsCursor == (u8) 5) {
+            if (dir < (i32) 0) {
+                if (self.contextLines > (u32) 0) {
+                    self.contextLines = self.contextLines - (u32) 1;
+                }
+            } else if (self.contextLines < (u32) 20) {
+                self.contextLines = self.contextLines + (u32) 1;
+            }
+        } else if (self.settingsCursor == (u8) 6) {
+            if (dir < (i32) 0) {
+                if (self.workspaceLimitMb > (u32) 192) {
+                    self.workspaceLimitMb = self.workspaceLimitMb - (u32) 128;
+                } else {
+                    self.workspaceLimitMb = (u32) 64;
+                }
+            } else if (self.workspaceLimitMb + (u32) 128 <= (u32) 16384) {
+                self.workspaceLimitMb = self.workspaceLimitMb + (u32) 128;
+            }
+        } else if (self.settingsCursor == (u8) 7) {
+            if (dir < (i32) 0) {
+                if (self.maxEdits > (u32) 80) {
+                    self.maxEdits = self.maxEdits - (u32) 64;
+                } else {
+                    self.maxEdits = (u32) 16;
+                }
+            } else if (self.maxEdits + (u32) 64 <= (u32) 4096) {
+                self.maxEdits = self.maxEdits + (u32) 64;
+            }
+        }
+        DifferenceApp.syncOverlaySettings(self);
     }
 
     /**
@@ -309,8 +382,7 @@ class DifferenceApp : TerminalApp {
     private fn setOverlayMode(self, u8 mode) {
         DifferenceOverlay.setMode(self.overlay, mode);
         DifferenceFooterBar.setActiveOverlay(self.footer, mode);
-        DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
-                                       self.layoutMode, TerminalScrollPanel.isFollowTail(self.feed));
+        DifferenceApp.syncOverlaySettings(self);
     }
 
     /**
@@ -498,15 +570,21 @@ class DifferenceApp : TerminalApp {
             }
             if (ovMode == (u8) 2) {
                 if (key == TerminalInput.keyDown() || (key == TerminalInput.keyChar() && ch == (u32) 106)) {
-                    self.settingsCursor = (self.settingsCursor + (u8) 1) % (u8) 3;
-                    DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
-                                                   self.layoutMode, TerminalScrollPanel.isFollowTail(self.feed));
+                    self.settingsCursor = (self.settingsCursor + (u8) 1) % (u8) 8;
+                    DifferenceApp.syncOverlaySettings(self);
                     return true;
                 }
                 if (key == TerminalInput.keyUp() || (key == TerminalInput.keyChar() && ch == (u32) 107)) {
-                    self.settingsCursor = self.settingsCursor > (u8) 0 ? self.settingsCursor - (u8) 1 : (u8) 2;
-                    DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
-                                                   self.layoutMode, TerminalScrollPanel.isFollowTail(self.feed));
+                    self.settingsCursor = self.settingsCursor > (u8) 0 ? self.settingsCursor - (u8) 1 : (u8) 7;
+                    DifferenceApp.syncOverlaySettings(self);
+                    return true;
+                }
+                if (key == TerminalInput.keyLeft() || (key == TerminalInput.keyChar() && (ch == (u32) 45 || ch == (u32) 104))) {
+                    DifferenceApp.stepActiveSetting(self, (i32) -1);
+                    return true;
+                }
+                if (key == TerminalInput.keyRight() || (key == TerminalInput.keyChar() && (ch == (u32) 43 || ch == (u32) 61 || ch == (u32) 108))) {
+                    DifferenceApp.stepActiveSetting(self, (i32) 1);
                     return true;
                 }
                 if (key == TerminalInput.keyEnter() || (key == TerminalInput.keyChar() && ch == (u32) 32)) {
@@ -514,11 +592,18 @@ class DifferenceApp : TerminalApp {
                         DifferenceApp.toggleCollapseAll(self);
                     } else if (self.settingsCursor == (u8) 1) {
                         DifferenceApp.cycleLayoutAll(self);
-                    } else {
+                    } else if (self.settingsCursor == (u8) 2) {
                         bool ft = !TerminalScrollPanel.isFollowTail(self.feed);
                         TerminalScrollPanel.setFollowTail(self.feed, ft);
-                        DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
-                                                       self.layoutMode, ft);
+                        DifferenceApp.syncOverlaySettings(self);
+                    } else if (self.settingsCursor == (u8) 3) {
+                        self.colorEnabled = !self.colorEnabled;
+                        DifferenceApp.syncOverlaySettings(self);
+                    } else if (self.settingsCursor == (u8) 4) {
+                        self.diffIcons = !self.diffIcons;
+                        DifferenceApp.syncOverlaySettings(self);
+                    } else {
+                        DifferenceApp.stepActiveSetting(self, (i32) 1);
                     }
                     return true;
                 }

@@ -31,7 +31,7 @@ The `vex-rewrite` branch adds a native Vex TUI port under `vex/` built on `core`
 | `vex/DifferenceApp.vex` | Main TUI app wiring `TerminalApp`, `TerminalScrollPanel`, `TerminalListView`, `TerminalDiffPanel`, live directory watching, and event feed |
 | `vex/DifferenceHeaderBar.vex` | Top summary bar (watched file count, modification count, cumulative `+added -removed`) |
 | `vex/DifferenceFooterBar.vex` | Bottom bar (watched directory path, Help `?`, Settings `Ctrl + O`) |
-| `vex/DifferenceOverlay.vex` | Interactive Help and Settings modal overlays |
+| `vex/DifferenceOverlay.vex` | Interactive Help and Settings modal overlays (all 8 settings: Collapse mode, Diff layout, Follow tail, Color, Diff icons, Context lines, Workspace limit, Max edits -- plus read-only `Vex version: vex 0.2.0` badge) |
 | `vex/DifferenceTest.vex` | Automated test suite covering Myers diffing, large-file edits, hunk grouping, and atomic-save classification (9/9 passing under `--debug --sanitize`) |
 
 ## Problem it is trying to solve (it is niche)
