@@ -1,0 +1,348 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package difference.vex
+
+#import vex.tui.TerminalCanvas
+#import vex.tui.TerminalColor
+#import vex.tui.TerminalComponent
+#import vex.tui.TerminalInput
+#import vex.tui.TerminalPen
+#import vex.tui.TerminalStyle
+
+
+/**
+ * Root overlay host for `difference` that paints its wrapped content first and
+ * optionally draws a centered Shortcuts (`?`) or Settings (`ctrl + o`) modal
+ * dialog on top.
+ *
+ * How it works:
+ * Extends `TerminalComponent` and owns a single `content` child (the main
+ * vertical `TerminalPanel`). During `paint`, renders `content` across the full
+ * canvas, then overlays either the Shortcuts modal (`mode == 1`) or the
+ * interactive Settings modal (`mode == 2`) with a bordered frame and close
+ * pill (` x `).
+ *
+ * Memory, Ownership & `#hotcode`:
+ * Takes ownership of `content` and releases it inside `close(self)`. All modal
+ * pens are created and released within `paint` with zero retained leaks.
+ *
+ * Scope and Limitations:
+ * - Settings modal currently exposes 3 live interactive toggles: Collapse mode,
+ *   Diff layout (`AUTO` / `SPLIT` / `UNIFIED`), and Follow tail.
+ *
+ * Example:
+ * ```vex
+ * DifferenceOverlay root = DifferenceOverlay(mainPanel);
+ * TerminalFrame.setRoot(frame, root);
+ * ```
+ *
+ * @field content        owned primary UI tree painted beneath overlays
+ * @field mode           `0` = none, `1` = Shortcuts Help, `2` = Settings
+ * @field settingsCursor active row inside Settings modal (`0`..`2`)
+ * @field collapseMode   current Collapse mode setting value
+ * @field layoutMode     current Diff layout (`0` = AUTO, `1` = UNIFIED, `2` = SPLIT)
+ * @field followTail     current Follow tail setting value
+ * @field closed         idempotent close guard
+ * @see vex.tui.TerminalComponent
+ */
+class DifferenceOverlay : TerminalComponent {
+    struct {
+        TerminalComponent content,
+        u8 mode,
+        u8 settingsCursor,
+        bool collapseMode,
+        u8 layoutMode,
+        bool followTail,
+        bool closed
+    }
+
+    /**
+     * Constructs a `DifferenceOverlay` wrapping `content`.
+     *
+     * @param content owned primary component tree
+     */
+    construct(TerminalComponent content) {
+        self.visible = true;
+        self.dirty = true;
+        self.prefWidth = (u32) 0;
+        self.prefHeight = (u32) 0;
+        self.content = content;
+        self.mode = (u8) 0;
+        self.settingsCursor = (u8) 0;
+        self.collapseMode = true;
+        self.layoutMode = (u8) 0;
+        self.followTail = false;
+        self.closed = false;
+    }
+
+    /** @param self overlay handle @return active mode (`0` none, `1` help, `2` settings) */
+    u8 getMode(self) { return self.mode; }
+
+    /** @param self overlay handle @return active settings cursor (`0`..`2`) */
+    u8 getSettingsCursor(self) { return self.settingsCursor; }
+
+    /**
+     * Sets the active overlay mode (`0` = none, `1` = help, `2` = settings).
+     *
+     * @param self overlay handle
+     * @param mode overlay mode constant
+     */
+    fn setMode(self, u8 mode) {
+        self.mode = mode;
+        self.dirty = true;
+    }
+
+    /**
+     * Updates the Settings modal cursor and reflected toggle states.
+     *
+     * @param self         overlay handle
+     * @param cursor       active item index (`0`..`2`)
+     * @param collapseMode global collapse mode flag
+     * @param layoutMode   diff layout mode (`0`..`2`)
+     * @param followTail   follow-tail flag
+     */
+    fn syncSettings(self, u8 cursor, bool collapseMode, u8 layoutMode, bool followTail) {
+        self.settingsCursor = cursor;
+        self.collapseMode = collapseMode;
+        self.layoutMode = layoutMode;
+        self.followTail = followTail;
+        self.dirty = true;
+    }
+
+    /**
+     * Draws a centered bordered modal box with title and red ` x ` close pill.
+     *
+     * @param canvas root canvas
+     * @param mx     left column
+     * @param my     top row
+     * @param mw     modal width
+     * @param mh     modal height
+     * @param title  header title text
+     */
+    private fn paintFrame(TerminalCanvas canvas, u32 mx, u32 my, u32 mw, u32 mh, string title) {
+        u32 bg = TerminalColor.rgb((u8) 24, (u8) 30, (u8) 42);
+        TerminalPen fillPen = TerminalPen(
+            TerminalStyle.none(),
+            TerminalColor.rgb((u8) 220, (u8) 228, (u8) 236),
+            bg
+        );
+        TerminalPen borderPen = TerminalPen(
+            TerminalStyle.none(),
+            TerminalColor.rgb((u8) 98, (u8) 152, (u8) 224),
+            bg
+        );
+        TerminalPen titlePen = TerminalPen(
+            TerminalStyle.bold(),
+            TerminalColor.rgb((u8) 245, (u8) 250, (u8) 255),
+            bg
+        );
+        TerminalPen closePen = TerminalPen(
+            TerminalStyle.bold(),
+            TerminalColor.rgb((u8) 255, (u8) 220, (u8) 218),
+            TerminalColor.rgb((u8) 140, (u8) 42, (u8) 52)
+        );
+
+        TerminalCanvas.fill(canvas, mx, my, mw, mh, (u32) 32, fillPen);
+        TerminalCanvas.box(canvas, mx, my, mw, mh, borderPen);
+        if (mw > (u32) 10) {
+            (fn) TerminalCanvas.text(canvas, mx + (u32) 2, my, title, titlePen);
+            (fn) TerminalCanvas.text(canvas, mx + mw - (u32) 5, my, " x ", closePen);
+        }
+
+        deconstruct(fillPen);
+        deconstruct(borderPen);
+        deconstruct(titlePen);
+        deconstruct(closePen);
+    }
+
+    /**
+     * Paints one row in the Shortcuts Help modal.
+     *
+     * @param canvas root canvas
+     * @param mx     modal left
+     * @param mw     modal width
+     * @param ry     row y
+     * @param name   left description
+     * @param keyTxt right keycap text
+     * @param nPen   description pen
+     * @param kPen   keycap pen
+     */
+    private fn paintHelpRow(TerminalCanvas canvas, u32 mx, u32 mw, u32 ry,
+                            string name, string keyTxt, TerminalPen nPen, TerminalPen kPen) {
+        u32 innerRight = mx + mw - (u32) 2;
+        u32 klen = (u32) keyTxt.len;
+        u32 kx = innerRight > klen ? innerRight - klen : mx + (u32) 2;
+        (fn) TerminalCanvas.text(canvas, mx + (u32) 2, ry, name, nPen);
+        if (kx + klen <= mx + mw - (u32) 1) {
+            (fn) TerminalCanvas.text(canvas, kx, ry, keyTxt, kPen);
+        }
+    }
+
+    /**
+     * Paints one interactive row in the Settings modal.
+     *
+     * @param canvas root canvas
+     * @param mx     modal left
+     * @param mw     modal width
+     * @param ry     row y
+     * @param sel    true when selected
+     * @param label  setting label
+     * @param valTxt right pill text
+     * @param pillBg pill background colour
+     */
+    private fn paintSettingRow(TerminalCanvas canvas, u32 mx, u32 mw, u32 ry,
+                               bool sel, string label, string valTxt, u32 pillBg) {
+        u32 bg = sel
+            ? TerminalColor.rgb((u8) 38, (u8) 54, (u8) 78)
+            : TerminalColor.rgb((u8) 24, (u8) 30, (u8) 42);
+        TerminalPen rowPen = TerminalPen(
+            TerminalStyle.none(),
+            TerminalColor.rgb((u8) 225, (u8) 232, (u8) 240),
+            bg
+        );
+        TerminalPen dotPen = TerminalPen(
+            TerminalStyle.bold(),
+            TerminalColor.rgb((u8) 121, (u8) 192, (u8) 255),
+            bg
+        );
+        TerminalPen valPen = TerminalPen(
+            TerminalStyle.bold(),
+            TerminalColor.rgb((u8) 250, (u8) 252, (u8) 255),
+            pillBg
+        );
+        if (mw > (u32) 2) {
+            TerminalCanvas.fill(canvas, mx + (u32) 1, ry, mw - (u32) 2, (u32) 1, (u32) 32, rowPen);
+        }
+        TerminalCanvas.put(canvas, mx + (u32) 2, ry, sel ? (u32) 9679 : (u32) 32, dotPen);
+        (fn) TerminalCanvas.text(canvas, mx + (u32) 4, ry, label, rowPen);
+        u32 innerRight = mx + mw - (u32) 2;
+        u32 vlen = (u32) valTxt.len;
+        u32 vx = innerRight > vlen ? innerRight - vlen : mx + (u32) 4;
+        (fn) TerminalCanvas.text(canvas, vx, ry, valTxt, valPen);
+
+        deconstruct(rowPen);
+        deconstruct(dotPen);
+        deconstruct(valPen);
+    }
+
+    /**
+     * Paints the wrapped content tree and, when active, the modal overlay.
+     *
+     * @param self   overlay handle
+     * @param canvas full frame viewport
+     */
+    fn paint(self, TerminalCanvas canvas) {
+        if (!self.visible) {
+            return;
+        }
+        TerminalComponent.paint(self.content, canvas);
+        u32 w = TerminalCanvas.getWidth(canvas);
+        u32 h = TerminalCanvas.getHeight(canvas);
+        if (self.mode == (u8) 0 || w < (u32) 24 || h < (u32) 10) {
+            self.dirty = false;
+            return;
+        }
+
+        if (self.mode == (u8) 1) {
+            u32 mw = w > (u32) 62 ? (u32) 60 : w - (u32) 2;
+            u32 mh = h > (u32) 16 ? (u32) 14 : h - (u32) 2;
+            u32 mx = (w - mw) / (u32) 2;
+            u32 my = (h - mh) / (u32) 2;
+            DifferenceOverlay.paintFrame(canvas, mx, my, mw, mh, " Shortcuts ");
+            u32 bg = TerminalColor.rgb((u8) 24, (u8) 30, (u8) 42);
+            TerminalPen nPen = TerminalPen(TerminalStyle.none(), TerminalColor.rgb((u8) 210, (u8) 220, (u8) 232), bg);
+            TerminalPen kPen = TerminalPen(TerminalStyle.bold(), TerminalColor.rgb((u8) 121, (u8) 192, (u8) 255),
+                                           TerminalColor.rgb((u8) 34, (u8) 44, (u8) 62));
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + (u32) 2, "Expand or collapse diff", " enter / space / click ", nPen, kPen);
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + (u32) 3, "Toggle collapse mode (all)", " option + o / o ", nPen, kPen);
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + (u32) 4, "Open or close settings", " ctrl + o ", nPen, kPen);
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + (u32) 5, "Select previous / next edit", " k / j  up / down ", nPen, kPen);
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + (u32) 6, "Scroll code horizontally", " h / l  left / right ", nPen, kPen);
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + (u32) 7, "Scroll viewport", " pgup / pgdn / wheel ", nPen, kPen);
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + (u32) 8, "Cycle diff layout", " s ", nPen, kPen);
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + (u32) 9, "Toggle follow tail", " f ", nPen, kPen);
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + (u32) 10, "Quit", " q ", nPen, kPen);
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + mh - (u32) 2, "Close dialog", " esc / ? ", nPen, kPen);
+            deconstruct(nPen);
+            deconstruct(kPen);
+        } else if (self.mode == (u8) 2) {
+            u32 mw = w > (u32) 56 ? (u32) 54 : w - (u32) 2;
+            u32 mh = (u32) 9;
+            u32 mx = (w - mw) / (u32) 2;
+            u32 my = (h - mh) / (u32) 2;
+            DifferenceOverlay.paintFrame(canvas, mx, my, mw, mh, " Settings ");
+
+            u32 onBg = TerminalColor.rgb((u8) 34, (u8) 120, (u8) 68);
+            u32 offBg = TerminalColor.rgb((u8) 56, (u8) 64, (u8) 78);
+            u32 blueBg = TerminalColor.rgb((u8) 48, (u8) 92, (u8) 165);
+
+            DifferenceOverlay.paintSettingRow(canvas, mx, mw, my + (u32) 2,
+                self.settingsCursor == (u8) 0, "Collapse mode",
+                self.collapseMode ? " YES " : " NO ", self.collapseMode ? onBg : offBg);
+
+            string layStr = " AUTO ";
+            if (self.layoutMode == (u8) 1) { layStr = " UNIFIED "; }
+            else if (self.layoutMode == (u8) 2) { layStr = " SPLIT "; }
+            DifferenceOverlay.paintSettingRow(canvas, mx, mw, my + (u32) 3,
+                self.settingsCursor == (u8) 1, "Diff layout", layStr, blueBg);
+
+            DifferenceOverlay.paintSettingRow(canvas, mx, mw, my + (u32) 4,
+                self.settingsCursor == (u8) 2, "Follow tail",
+                self.followTail ? " YES " : " NO ", self.followTail ? onBg : offBg);
+
+            u32 bg = TerminalColor.rgb((u8) 24, (u8) 30, (u8) 42);
+            TerminalPen nPen = TerminalPen(TerminalStyle.none(), TerminalColor.rgb((u8) 165, (u8) 176, (u8) 192), bg);
+            TerminalPen kPen = TerminalPen(TerminalStyle.bold(), TerminalColor.rgb((u8) 121, (u8) 192, (u8) 255),
+                                           TerminalColor.rgb((u8) 34, (u8) 44, (u8) 62));
+            DifferenceOverlay.paintHelpRow(canvas, mx, mw, my + mh - (u32) 2, "Toggle: enter   Close:", " esc ", nPen, kPen);
+            deconstruct(nPen);
+            deconstruct(kPen);
+        }
+
+        self.dirty = false;
+    }
+
+    /**
+     * Forwards input to `content` when no modal is open.
+     *
+     * @param self overlay handle
+     * @param inp  decoded input event
+     * @return true if consumed
+     */
+    bool onInput(self, TerminalInput inp) {
+        if (self.mode != (u8) 0) {
+            return false;
+        }
+        return TerminalComponent.onInput(self.content, inp);
+    }
+
+    /**
+     * Closes and deconstructs the wrapped `content` tree (idempotent).
+     *
+     * @param self overlay handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        TerminalComponent.close(self.content);
+        deconstruct(self.content);
+    }
+}

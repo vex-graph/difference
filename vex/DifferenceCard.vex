@@ -1,0 +1,478 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package difference.vex
+
+#import vex.tui.TerminalCanvas
+#import vex.tui.TerminalColor
+#import vex.tui.TerminalComponent
+#import vex.tui.TerminalDiffPanel
+#import vex.tui.TerminalInput
+#import vex.tui.TerminalPen
+#import vex.tui.TerminalStyle
+#import difference.vex.DiffEngine
+
+
+/**
+ * Collapsible edit-log card for the Vex port of `difference`.
+ *
+ * Renders a single aligned summary row (`• #N [BADGE] /path  size  +A -R HH:MM:SS`)
+ * inside a `TerminalScrollPanel` when collapsed, and expands inline to display
+ * its owned `TerminalDiffPanel` directly underneath when toggled open.
+ *
+ * How it works:
+ * Extends `TerminalComponent` and dynamically updates `prefHeight` (`1` when
+ * collapsed, `1 + diffLineCount + 1` when expanded) so the parent
+ * `TerminalScrollPanel` automatically reflows every sibling below it.
+ *
+ * Memory, Ownership & `#hotcode`:
+ * Owns its `DiffEngine` (keeping split line slices alive), its inline
+ * `TerminalDiffPanel`, and its colour pens. Release via `close(self)` +
+ * `deconstruct(self)` (invoked automatically by `TerminalScrollPanel.close`).
+ *
+ * Scope and Limitations:
+ * - Numeric columns (`seqDigits`, `addDigits`, `delDigits`) are configured by
+ *   the parent app so all rows in the feed align vertically.
+ * - `onInput` returns `false`; selection and expand/collapse are coordinated
+ *   by `DifferenceApp`.
+ *
+ * Example:
+ * ```vex
+ * DifferenceCard card = DifferenceCard((u32) 1, (u8) 2, "/core/lang/Class.vex",
+ *     "9.75 KB", "14:20:35", oldSrc, newSrc);
+ * (fn) TerminalScrollPanel.addChild(feed, card);
+ * ```
+ *
+ * @field seqNum      1-based modification sequence number
+ * @field eventKind   `0` = EDIT, `1` = NEW, `2` = MOVED, `3` = DELETED
+ * @field pathText    borrowed slash-prefixed file path
+ * @field sizeText    borrowed human-readable size string (e.g. `"8.77 KB"`)
+ * @field timeText    borrowed `HH:MM:SS` timestamp string
+ * @field added       added line count
+ * @field removed     removed line count
+ * @field seqDigits   column width for `#N` alignment
+ * @field addDigits   column width for `+A` alignment
+ * @field delDigits   column width for `-R` alignment
+ * @field selected    true when this card is the active cursor row
+ * @field expanded    true when the inline diff panel is visible
+ * @field engine      owned `DiffEngine` backing the diff lines
+ * @field diffPanel   owned inline `TerminalDiffPanel`
+ * @field closed      idempotent close guard
+ * @see vex.tui.TerminalScrollPanel
+ * @see vex.tui.TerminalDiffPanel
+ */
+class DifferenceCard : TerminalComponent {
+    struct {
+        u32 seqNum,
+        u8 eventKind,
+        string pathText,
+        string sizeText,
+        string timeText,
+        u32 added,
+        u32 removed,
+        u32 seqDigits,
+        u32 addDigits,
+        u32 delDigits,
+        bool selected,
+        bool expanded,
+        DiffEngine engine,
+        TerminalDiffPanel diffPanel,
+        bool closed
+    }
+
+    /** @return event kind constant for `EDIT` (`0`) */
+    u8 kindEdit() { return (u8) 0; }
+
+    /** @return event kind constant for `NEW` (`1`) */
+    u8 kindNew() { return (u8) 1; }
+
+    /** @return event kind constant for `MOVED` (`2`) */
+    u8 kindMoved() { return (u8) 2; }
+
+    /** @return event kind constant for `DELETED` (`3`) */
+    u8 kindDeleted() { return (u8) 3; }
+
+    /**
+     * Classifies a filesystem watch event accurately, preventing atomic saves
+     * (temp-file + `rename()` onto an existing tracked file) from being
+     * mislabeled as `MOVED`.
+     *
+     * @param hadPrev   true when the path already had a snapshot in memory
+     * @param existsNow true when the path currently exists on disk
+     * @param osDeleted true when the OS watcher flagged deletion
+     * @param osCreated true when the OS watcher flagged creation
+     * @param osRenamed true when the OS watcher flagged rename/move
+     * @return normalized event kind (`kindEdit`, `kindNew`, `kindMoved`, or `kindDeleted`)
+     */
+    u8 classifyEvent(bool hadPrev, bool existsNow, bool osDeleted, bool osCreated, bool osRenamed) {
+        if (!existsNow) {
+            if (osDeleted || hadPrev) {
+                return (u8) 3;
+            }
+            return (u8) 3;
+        }
+        if (hadPrev) {
+            return (u8) 0;
+        }
+        if (osRenamed && !osCreated) {
+            return (u8) 2;
+        }
+        return (u8) 1;
+    }
+
+    /**
+     * Constructs a collapsed `DifferenceCard` and computes its line-level diff
+     * immediately via `DiffEngine`.
+     *
+     * @param seqNum    1-based sequence number
+     * @param eventKind event badge kind (`0`..`3`)
+     * @param pathText  slash-prefixed file path
+     * @param sizeText  formatted size string
+     * @param timeText  formatted `HH:MM:SS` timestamp
+     * @param oldText   previous file contents
+     * @param newText   updated file contents
+     */
+    construct(u32 seqNum, u8 eventKind, string pathText, string sizeText,
+              string timeText, string oldText, string newText) {
+        self.visible = true;
+        self.dirty = true;
+        self.prefWidth = (u32) 0;
+        self.prefHeight = (u32) 1;
+        self.seqNum = seqNum;
+        self.eventKind = eventKind;
+        self.pathText = pathText;
+        self.sizeText = sizeText;
+        self.timeText = timeText;
+        self.seqDigits = (u32) 2;
+        self.addDigits = (u32) 3;
+        self.delDigits = (u32) 2;
+        self.selected = false;
+        self.expanded = false;
+        self.engine = DiffEngine();
+        self.diffPanel = TerminalDiffPanel((bytes) 256);
+        TerminalDiffPanel.setShowHeader(self.diffPanel, false);
+        TerminalDiffPanel.setFocused(self.diffPanel, false);
+        DiffEngine.loadDiff(self.engine, self.diffPanel, pathText, oldText, newText);
+        self.added = DiffEngine.getLastAdded(self.engine);
+        self.removed = DiffEngine.getLastRemoved(self.engine);
+        self.closed = false;
+    }
+
+    /** @param self card handle @return added line count */
+    u32 getAdded(self) { return self.added; }
+
+    /** @param self card handle @return removed line count */
+    u32 getRemoved(self) { return self.removed; }
+
+    /** @param self card handle @return true when expanded */
+    bool isExpanded(self) { return self.expanded; }
+
+    /** @param self card handle @return inline diff panel handle */
+    TerminalDiffPanel getDiffPanel(self) { return self.diffPanel; }
+
+    /**
+     * Configures column digit widths so `#N`, `+A`, and `-R` align cleanly
+     * across every row in the feed.
+     *
+     * @param self card handle
+     * @param seqD max `#N` digits
+     * @param addD max `+A` digits
+     * @param delD max `-R` digits
+     */
+    fn setColumnWidths(self, u32 seqD, u32 addD, u32 delD) {
+        self.seqDigits = seqD > (u32) 0 ? seqD : (u32) 1;
+        self.addDigits = addD > (u32) 0 ? addD : (u32) 1;
+        self.delDigits = delD > (u32) 0 ? delD : (u32) 1;
+        self.dirty = true;
+    }
+
+    /**
+     * Marks this card as selected or unselected.
+     *
+     * @param self card handle
+     * @param sel  selection state
+     */
+    fn setSelected(self, bool sel) {
+        self.selected = sel;
+        self.dirty = true;
+    }
+
+    /**
+     * Expands or collapses the inline diff panel and updates `prefHeight`.
+     *
+     * @param self card handle
+     * @param exp  true to expand inline diff, false to collapse to 1 row
+     */
+    fn setExpanded(self, bool exp) {
+        self.expanded = exp;
+        if (exp) {
+            bytes lines = TerminalDiffPanel.getLineCount(self.diffPanel);
+            u32 dh = lines > (bytes) 0 ? (u32) lines : (u32) 1;
+            self.prefHeight = (u32) 1 + dh + (u32) 1;
+        } else {
+            self.prefHeight = (u32) 1;
+        }
+        self.dirty = true;
+    }
+
+    /**
+     * Returns decimal digit count of `v` (minimum 1).
+     *
+     * @param v non-negative integer
+     * @return digit count
+     */
+    u32 digitCount(u32 v) {
+        u32 d = (u32) 1;
+        u32 cur = v;
+        while (cur >= (u32) 10) {
+            cur = cur / (u32) 10;
+            d = d + (u32) 1;
+        }
+        return d;
+    }
+
+    /**
+     * Draws a non-negative integer right-aligned with a prefix character
+     * (e.g. `'#'`, `'+'`, `'-'`) inside `colW` columns.
+     *
+     * @param canvas target canvas
+     * @param x      starting column
+     * @param y      row
+     * @param colW   total field width (including prefix)
+     * @param prefix leading ASCII codepoint
+     * @param num    non-negative value
+     * @param pen    brush
+     */
+    private fn drawPrefixedRight(TerminalCanvas canvas, u32 x, u32 y, u32 colW,
+                                 u32 prefix, u32 num, TerminalPen pen) {
+        u32 digits = DifferenceCard.digitCount(num);
+        u32 need = digits + (u32) 1;
+        u32 pad = colW > need ? colW - need : (u32) 0;
+        u32 cx = x + pad;
+        TerminalCanvas.put(canvas, cx, y, prefix, pen);
+        cx = cx + (u32) 1;
+        u32 div = (u32) 1;
+        u32 tmp = num;
+        while (tmp >= (u32) 10) {
+            tmp = tmp / (u32) 10;
+            div = div * (u32) 10;
+        }
+        while (div > (u32) 0) {
+            u32 d = (num / div) % (u32) 10;
+            TerminalCanvas.put(canvas, cx, y, (u32) 48 + d, pen);
+            cx = cx + (u32) 1;
+            div = div / (u32) 10;
+        }
+    }
+
+    /**
+     * Paints the summary row and, when expanded, the inline `TerminalDiffPanel`.
+     *
+     * @param self   card handle
+     * @param canvas clipped viewport assigned by `TerminalScrollPanel`
+     */
+    fn paint(self, TerminalCanvas canvas) {
+        if (!self.visible) {
+            return;
+        }
+        u32 w = TerminalCanvas.getWidth(canvas);
+        u32 h = TerminalCanvas.getHeight(canvas);
+        if (w == (u32) 0 || h == (u32) 0) {
+            self.dirty = false;
+            return;
+        }
+
+        u32 rowBg = self.selected
+            ? TerminalColor.rgb((u8) 34, (u8) 46, (u8) 66)
+            : TerminalColor.rgb((u8) 20, (u8) 25, (u8) 34);
+        TerminalPen basePen = TerminalPen(
+            TerminalStyle.none(),
+            TerminalColor.rgb((u8) 220, (u8) 228, (u8) 236),
+            rowBg
+        );
+        TerminalCanvas.fill(canvas, (u32) 0, (u32) 0, w, (u32) 1, (u32) 32, basePen);
+
+        u32 addColW = self.addDigits + (u32) 1;
+        u32 delColW = self.delDigits + (u32) 1;
+        u32 timeLen = (u32) self.timeText.len;
+        u32 rightLen = addColW + (u32) 1 + delColW + (u32) 2 + timeLen + (u32) 1;
+        u32 rightStart = w > rightLen ? w - rightLen : (u32) 0;
+
+        u32 x = (u32) 0;
+        if (x + (u32) 2 < w) {
+            TerminalPen dotPen = TerminalPen(
+                TerminalStyle.bold(),
+                TerminalColor.rgb((u8) 121, (u8) 192, (u8) 255),
+                rowBg
+            );
+            TerminalCanvas.put(canvas, x, (u32) 0, self.selected ? (u32) 9679 : (u32) 32, dotPen);
+            deconstruct(dotPen);
+            x = x + (u32) 2;
+        }
+
+        u32 seqColW = self.seqDigits + (u32) 1;
+        if (x + seqColW + (u32) 1 < rightStart) {
+            TerminalPen seqPen = TerminalPen(
+                TerminalStyle.none(),
+                TerminalColor.rgb((u8) 140, (u8) 152, (u8) 170),
+                rowBg
+            );
+            DifferenceCard.drawPrefixedRight(canvas, x, (u32) 0, seqColW, (u32) 35, self.seqNum, seqPen);
+            deconstruct(seqPen);
+            x = x + seqColW + (u32) 1;
+        }
+
+        string pillText = " EDIT ";
+        u32 pillBg = TerminalColor.rgb((u8) 178, (u8) 118, (u8) 28);
+        if (self.eventKind == (u8) 1) {
+            pillText = " NEW ";
+            pillBg = TerminalColor.rgb((u8) 34, (u8) 120, (u8) 68);
+        } else if (self.eventKind == (u8) 2) {
+            pillText = " MOVED ";
+            pillBg = TerminalColor.rgb((u8) 48, (u8) 92, (u8) 165);
+        } else if (self.eventKind == (u8) 3) {
+            pillText = " DELETED ";
+            pillBg = TerminalColor.rgb((u8) 165, (u8) 42, (u8) 52);
+        }
+        u32 pillLen = (u32) pillText.len;
+        if (x + pillLen < rightStart) {
+            TerminalPen pillPen = TerminalPen(
+                TerminalStyle.bold(),
+                TerminalColor.rgb((u8) 250, (u8) 252, (u8) 255),
+                pillBg
+            );
+            (fn) TerminalCanvas.text(canvas, x, (u32) 0, pillText, pillPen);
+            deconstruct(pillPen);
+            x = x + pillLen + (u32) 1;
+        }
+
+        u32 sizeLen = (u32) self.sizeText.len;
+        u32 pathLen = (u32) self.pathText.len;
+        if (pathLen > (u32) 0 && x < rightStart) {
+            u32 gapForSize = (sizeLen > (u32) 0 && rightStart > x + sizeLen + (u32) 3)
+                ? sizeLen + (u32) 2 : (u32) 0;
+            u32 maxPath = rightStart > x + gapForSize + (u32) 1
+                ? rightStart - x - gapForSize - (u32) 1 : (u32) 0;
+            if (maxPath > (u32) 0) {
+                TerminalPen pathPen = TerminalPen(
+                    TerminalStyle.bold(),
+                    TerminalColor.rgb((u8) 240, (u8) 246, (u8) 252),
+                    rowBg
+                );
+                if (pathLen <= maxPath) {
+                    (fn) TerminalCanvas.text(canvas, x, (u32) 0, self.pathText, pathPen);
+                    x = x + pathLen + (u32) 2;
+                } else if (maxPath > (u32) 3) {
+                    TerminalCanvas pSub = TerminalCanvas.sub(canvas, x, (u32) 0, maxPath - (u32) 3, (u32) 1);
+                    (fn) TerminalCanvas.text(pSub, (u32) 0, (u32) 0, self.pathText, pathPen);
+                    deconstruct(pSub);
+                    (fn) TerminalCanvas.text(canvas, x + maxPath - (u32) 3, (u32) 0, "...", pathPen);
+                    x = x + maxPath + (u32) 2;
+                }
+                deconstruct(pathPen);
+            }
+        }
+
+        if (sizeLen > (u32) 0 && x + sizeLen < rightStart) {
+            TerminalPen szPen = TerminalPen(
+                TerminalStyle.none(),
+                TerminalColor.rgb((u8) 139, (u8) 150, (u8) 168),
+                rowBg
+            );
+            (fn) TerminalCanvas.text(canvas, x, (u32) 0, self.sizeText, szPen);
+            deconstruct(szPen);
+        }
+
+        if (rightStart < w) {
+            u32 rx = rightStart;
+            TerminalPen addPen = TerminalPen(
+                TerminalStyle.bold(),
+                TerminalColor.rgb((u8) 126, (u8) 231, (u8) 135),
+                rowBg
+            );
+            TerminalPen delPen = TerminalPen(
+                TerminalStyle.bold(),
+                TerminalColor.rgb((u8) 255, (u8) 123, (u8) 114),
+                rowBg
+            );
+            TerminalPen timePen = TerminalPen(
+                TerminalStyle.none(),
+                TerminalColor.rgb((u8) 130, (u8) 142, (u8) 160),
+                rowBg
+            );
+            DifferenceCard.drawPrefixedRight(canvas, rx, (u32) 0, addColW, (u32) 43, self.added, addPen);
+            rx = rx + addColW + (u32) 1;
+            if (rx + delColW <= w) {
+                DifferenceCard.drawPrefixedRight(canvas, rx, (u32) 0, delColW, (u32) 45, self.removed, delPen);
+                rx = rx + delColW + (u32) 2;
+            }
+            if (rx < w) {
+                (fn) TerminalCanvas.text(canvas, rx, (u32) 0, self.timeText, timePen);
+            }
+            deconstruct(addPen);
+            deconstruct(delPen);
+            deconstruct(timePen);
+        }
+
+        deconstruct(basePen);
+
+        if (self.expanded && h > (u32) 1) {
+            bytes lines = TerminalDiffPanel.getLineCount(self.diffPanel);
+            u32 dh = lines > (bytes) 0 ? (u32) lines : (u32) 1;
+            u32 avail = h - (u32) 1;
+            u32 paintH = dh < avail ? dh : avail;
+            if (paintH > (u32) 0) {
+                TerminalCanvas sub = TerminalCanvas.sub(canvas, (u32) 0, (u32) 1, w, paintH);
+                TerminalDiffPanel.paint(self.diffPanel, sub);
+                deconstruct(sub);
+            }
+        }
+
+        self.dirty = false;
+    }
+
+    /**
+     * Card input is coordinated by `DifferenceApp`.
+     *
+     * @param self card handle
+     * @param inp  decoded input event
+     * @return false
+     */
+    bool onInput(self, TerminalInput inp) {
+        if (TerminalInput.getKind(inp) == (u8) 0) {
+            return false;
+        }
+        return false;
+    }
+
+    /**
+     * Releases the owned `DiffEngine` and `TerminalDiffPanel` (idempotent).
+     *
+     * @param self card handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        TerminalDiffPanel.close(self.diffPanel);
+        deconstruct(self.diffPanel);
+        DiffEngine.close(self.engine);
+        deconstruct(self.engine);
+    }
+}

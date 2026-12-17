@@ -1,0 +1,226 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package difference.vex
+
+#import vex.tui.TerminalCanvas
+#import vex.tui.TerminalColor
+#import vex.tui.TerminalComponent
+#import vex.tui.TerminalInput
+#import vex.tui.TerminalPen
+#import vex.tui.TerminalStyle
+
+
+/**
+ * Bottom footer bar widget for `difference` (watched directory path on the
+ * left, clickable `Help  ? ` and `Settings  ctrl + o ` keycap hints on the
+ * right).
+ *
+ * How it works:
+ * Extends `TerminalComponent` with `prefHeight = 1`. Records the painted column
+ * spans of the Help and Settings buttons (`helpX0..helpX1`, `setX0..setX1`) so
+ * `DifferenceApp` can hit-test mouse clicks on the footer bar accurately at any
+ * terminal width.
+ *
+ * Memory, Ownership & `#hotcode`:
+ * Fixed-size value struct with zero heap allocations; `watchRoot` is borrowed.
+ *
+ * Scope and Limitations:
+ * - Designed for a 1-row fixed slot at the bottom of a vertical `TerminalPanel`.
+ *
+ * Example:
+ * ```vex
+ * DifferenceFooterBar foot = DifferenceFooterBar("/Users/vexgraph/~vexlang");
+ * (fn) TerminalPanel.addFixed(root, foot, (u32) 1);
+ * ```
+ *
+ * @field watchRoot      borrowed root directory path
+ * @field activeOverlay  `0` = none, `1` = help, `2` = settings
+ * @field helpX0         left column of clickable Help button
+ * @field helpX1         exclusive right column of Help button
+ * @field settingsX0     left column of clickable Settings button
+ * @field settingsX1     exclusive right column of Settings button
+ * @see vex.tui.TerminalComponent
+ */
+class DifferenceFooterBar : TerminalComponent {
+    struct {
+        string watchRoot,
+        u8 activeOverlay,
+        u32 helpX0,
+        u32 helpX1,
+        u32 settingsX0,
+        u32 settingsX1
+    }
+
+    /**
+     * Constructs a `DifferenceFooterBar` displaying `watchRoot`.
+     *
+     * @param watchRoot watched directory path
+     */
+    construct(string watchRoot) {
+        self.visible = true;
+        self.dirty = true;
+        self.prefWidth = (u32) 0;
+        self.prefHeight = (u32) 1;
+        self.watchRoot = watchRoot;
+        self.activeOverlay = (u8) 0;
+        self.helpX0 = (u32) 0;
+        self.helpX1 = (u32) 0;
+        self.settingsX0 = (u32) 0;
+        self.settingsX1 = (u32) 0;
+    }
+
+    /**
+     * Sets which footer button should be highlighted (`0` = none, `1` = Help,
+     * `2` = Settings).
+     *
+     * @param self footer bar handle
+     * @param ov   active overlay code
+     */
+    fn setActiveOverlay(self, u8 ov) {
+        self.activeOverlay = ov;
+        self.dirty = true;
+    }
+
+    /** @param self footer handle @param x column @return true if column hits Help */
+    bool hitsHelp(self, u32 x) {
+        return x >= self.helpX0 && x < self.helpX1;
+    }
+
+    /** @param self footer handle @param x column @return true if column hits Settings */
+    bool hitsSettings(self, u32 x) {
+        return x >= self.settingsX0 && x < self.settingsX1;
+    }
+
+    /**
+     * Paints a label followed by a rounded-feel keycap pill and returns total
+     * columns drawn.
+     *
+     * @param canvas target canvas
+     * @param x      starting column
+     * @param label  regular label text
+     * @param keycap bold pill text
+     * @param active true to highlight pill in royal blue
+     * @param barBg  footer background colour
+     * @return columns drawn
+     */
+    private u32 paintKeyHint(TerminalCanvas canvas, u32 x, string label,
+                             string keycap, bool active, u32 barBg) {
+        u32 capBg = active
+            ? TerminalColor.rgb((u8) 48, (u8) 92, (u8) 165)
+            : TerminalColor.rgb((u8) 40, (u8) 48, (u8) 64);
+        u32 capFg = active
+            ? TerminalColor.rgb((u8) 250, (u8) 252, (u8) 255)
+            : TerminalColor.rgb((u8) 214, (u8) 226, (u8) 240);
+        TerminalPen lblPen = TerminalPen(
+            TerminalStyle.none(),
+            TerminalColor.rgb((u8) 165, (u8) 176, (u8) 192),
+            barBg
+        );
+        TerminalPen keyPen = TerminalPen(
+            TerminalStyle.bold(),
+            capFg,
+            capBg
+        );
+        u32 lAdv = TerminalCanvas.text(canvas, x, (u32) 0, label, lblPen);
+        TerminalCanvas.put(canvas, x + lAdv, (u32) 0, (u32) 32, lblPen);
+        u32 kAdv = TerminalCanvas.text(canvas, x + lAdv + (u32) 1, (u32) 0, keycap, keyPen);
+        deconstruct(lblPen);
+        deconstruct(keyPen);
+        return lAdv + (u32) 1 + kAdv;
+    }
+
+    /**
+     * Paints the watched path on the left and Help/Settings keycap pills on
+     * the right.
+     *
+     * @param self   footer bar handle
+     * @param canvas 1-row clipped viewport
+     */
+    fn paint(self, TerminalCanvas canvas) {
+        if (!self.visible) {
+            return;
+        }
+        u32 w = TerminalCanvas.getWidth(canvas);
+        u32 h = TerminalCanvas.getHeight(canvas);
+        if (w == (u32) 0 || h == (u32) 0) {
+            self.dirty = false;
+            return;
+        }
+
+        u32 barBg = TerminalColor.rgb((u8) 22, (u8) 27, (u8) 36);
+        TerminalPen botPen = TerminalPen(
+            TerminalStyle.none(),
+            TerminalColor.rgb((u8) 175, (u8) 186, (u8) 200),
+            barBg
+        );
+        TerminalCanvas.fill(canvas, (u32) 0, (u32) 0, w, (u32) 1, (u32) 32, botPen);
+
+        u32 helpBtnW = (u32) 4 + (u32) 1 + (u32) 3;
+        u32 setBtnW = (u32) 8 + (u32) 1 + (u32) 10;
+        u32 rightLen = helpBtnW + (u32) 2 + setBtnW + (u32) 1;
+        u32 rightX = w > rightLen ? w - rightLen : (u32) 0;
+
+        if (rightX > (u32) 2) {
+            u32 maxDir = rightX - (u32) 2;
+            TerminalCanvas dSub = TerminalCanvas.sub(canvas, (u32) 1, (u32) 0, maxDir, (u32) 1);
+            (fn) TerminalCanvas.text(dSub, (u32) 0, (u32) 0, self.watchRoot, botPen);
+            deconstruct(dSub);
+        }
+
+        if (rightX + helpBtnW <= w) {
+            u32 hw = DifferenceFooterBar.paintKeyHint(canvas, rightX, "Help", " ? ",
+                                                      self.activeOverlay == (u8) 1, barBg);
+            self.helpX0 = rightX;
+            self.helpX1 = rightX + hw;
+        }
+        u32 setX = rightX + helpBtnW + (u32) 2;
+        if (setX + setBtnW <= w) {
+            u32 sw = DifferenceFooterBar.paintKeyHint(canvas, setX, "Settings", " ctrl + o ",
+                                                      self.activeOverlay == (u8) 2, barBg);
+            self.settingsX0 = setX;
+            self.settingsX1 = setX + sw;
+        }
+
+        deconstruct(botPen);
+        self.dirty = false;
+    }
+
+    /**
+     * Footer clicks are routed by `DifferenceApp` via `hitsHelp`/`hitsSettings`.
+     *
+     * @param self footer handle
+     * @param inp  decoded input event
+     * @return false
+     */
+    bool onInput(self, TerminalInput inp) {
+        if (TerminalInput.getKind(inp) == (u8) 0) {
+            return false;
+        }
+        return false;
+    }
+
+    /**
+     * No-op close (no owned heap buffers).
+     *
+     * @param self footer handle
+     */
+    fn close(self) {
+        self.visible = false;
+    }
+}

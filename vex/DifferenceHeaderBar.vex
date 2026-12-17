@@ -1,0 +1,222 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package difference.vex
+
+#import vex.tui.TerminalCanvas
+#import vex.tui.TerminalColor
+#import vex.tui.TerminalComponent
+#import vex.tui.TerminalInput
+#import vex.tui.TerminalPen
+#import vex.tui.TerminalStyle
+#import difference.vex.DifferenceCard
+
+
+/**
+ * Top status bar widget for `difference` (` Difference ` badge on the left,
+ * file count, modification count, and cumulative `+added -removed` totals on
+ * the right).
+ *
+ * How it works:
+ * Extends `TerminalComponent` with `prefHeight = 1`. Paints the dark slate bar
+ * (`rgb(22, 27, 36)`), the royal-blue ` Difference ` brand pill at column 1,
+ * and right-aligned stats with zero heap allocations.
+ *
+ * Memory, Ownership & `#hotcode`:
+ * Fixed-size value struct with zero heap allocations; `close(self)` is a
+ * clean no-op.
+ *
+ * Scope and Limitations:
+ * - Designed for a 1-row fixed slot at the top of a vertical `TerminalPanel`.
+ *
+ * Example:
+ * ```vex
+ * DifferenceHeaderBar bar = DifferenceHeaderBar((u32) 1503, (u32) 18, (u32) 420, (u32) 85);
+ * (fn) TerminalPanel.addFixed(root, bar, (u32) 1);
+ * ```
+ *
+ * @field trackedFiles  total watched files
+ * @field modifications total recorded modifications
+ * @field totalAdded    cumulative lines added
+ * @field totalRemoved  cumulative lines removed
+ * @see vex.tui.TerminalComponent
+ */
+class DifferenceHeaderBar : TerminalComponent {
+    struct {
+        u32 trackedFiles,
+        u32 modifications,
+        u32 totalAdded,
+        u32 totalRemoved
+    }
+
+    /**
+     * Constructs a `DifferenceHeaderBar` with initial summary counters.
+     *
+     * @param files  tracked file count
+     * @param mods   modification count
+     * @param added  cumulative added lines
+     * @param removed cumulative removed lines
+     */
+    construct(u32 files, u32 mods, u32 added, u32 removed) {
+        self.visible = true;
+        self.dirty = true;
+        self.prefWidth = (u32) 0;
+        self.prefHeight = (u32) 1;
+        self.trackedFiles = files;
+        self.modifications = mods;
+        self.totalAdded = added;
+        self.totalRemoved = removed;
+    }
+
+    /**
+     * Updates the counters displayed on the right side of the header bar.
+     *
+     * @param self    header bar handle
+     * @param files   tracked file count
+     * @param mods    modification count
+     * @param added   cumulative added lines
+     * @param removed cumulative removed lines
+     */
+    fn setStats(self, u32 files, u32 mods, u32 added, u32 removed) {
+        self.trackedFiles = files;
+        self.modifications = mods;
+        self.totalAdded = added;
+        self.totalRemoved = removed;
+        self.dirty = true;
+    }
+
+    /**
+     * Draws a non-negative integer at `(x, 0)` and returns columns written.
+     *
+     * @param canvas target canvas
+     * @param x      starting column
+     * @param num    non-negative value
+     * @param pen    brush
+     * @return columns written
+     */
+    private u32 drawUint(TerminalCanvas canvas, u32 x, u32 num, TerminalPen pen) {
+        if (num == (u32) 0) {
+            TerminalCanvas.put(canvas, x, (u32) 0, (u32) 48, pen);
+            return (u32) 1;
+        }
+        u32 div = (u32) 1;
+        while (num / div >= (u32) 10) {
+            div = div * (u32) 10;
+        }
+        u32 col = (u32) 0;
+        while (div > (u32) 0) {
+            u32 d = (num / div) % (u32) 10;
+            TerminalCanvas.put(canvas, x + col, (u32) 0, (u32) 48 + d, pen);
+            col = col + (u32) 1;
+            div = div / (u32) 10;
+        }
+        return col;
+    }
+
+    /**
+     * Paints the ` Difference ` pill and right-aligned cumulative statistics.
+     *
+     * @param self   header bar handle
+     * @param canvas 1-row clipped viewport
+     */
+    fn paint(self, TerminalCanvas canvas) {
+        if (!self.visible) {
+            return;
+        }
+        u32 w = TerminalCanvas.getWidth(canvas);
+        u32 h = TerminalCanvas.getHeight(canvas);
+        if (w == (u32) 0 || h == (u32) 0) {
+            self.dirty = false;
+            return;
+        }
+
+        u32 barBg = TerminalColor.rgb((u8) 22, (u8) 27, (u8) 36);
+        TerminalPen topPen = TerminalPen(
+            TerminalStyle.none(),
+            TerminalColor.rgb((u8) 175, (u8) 186, (u8) 200),
+            barBg
+        );
+        TerminalPen brandPen = TerminalPen(
+            TerminalStyle.bold(),
+            TerminalColor.rgb((u8) 250, (u8) 252, (u8) 255),
+            TerminalColor.rgb((u8) 48, (u8) 92, (u8) 165)
+        );
+        TerminalPen addPen = TerminalPen(
+            TerminalStyle.bold(),
+            TerminalColor.rgb((u8) 126, (u8) 231, (u8) 135),
+            barBg
+        );
+        TerminalPen delPen = TerminalPen(
+            TerminalStyle.bold(),
+            TerminalColor.rgb((u8) 255, (u8) 123, (u8) 114),
+            barBg
+        );
+
+        TerminalCanvas.fill(canvas, (u32) 0, (u32) 0, w, (u32) 1, (u32) 32, topPen);
+        if (w >= (u32) 14) {
+            (fn) TerminalCanvas.text(canvas, (u32) 1, (u32) 0, " Difference ", brandPen);
+        }
+
+        u32 fd = DifferenceCard.digitCount(self.trackedFiles);
+        u32 md = DifferenceCard.digitCount(self.modifications);
+        u32 ad = DifferenceCard.digitCount(self.totalAdded);
+        u32 dd = DifferenceCard.digitCount(self.totalRemoved);
+        u32 rightLen = fd + (u32) 8 + md + (u32) 16 + (u32) 1 + ad + (u32) 1 + (u32) 1 + dd + (u32) 1;
+        if (w > (u32) 14 + rightLen) {
+            u32 rx = w - rightLen;
+            rx = rx + DifferenceHeaderBar.drawUint(canvas, rx, self.trackedFiles, topPen);
+            rx = rx + TerminalCanvas.text(canvas, rx, (u32) 0, " files  ", topPen);
+            rx = rx + DifferenceHeaderBar.drawUint(canvas, rx, self.modifications, topPen);
+            rx = rx + TerminalCanvas.text(canvas, rx, (u32) 0, " modifications  ", topPen);
+            TerminalCanvas.put(canvas, rx, (u32) 0, (u32) 43, addPen);
+            rx = rx + (u32) 1 + DifferenceHeaderBar.drawUint(canvas, rx + (u32) 1, self.totalAdded, addPen);
+            rx = rx + (u32) 1;
+            TerminalCanvas.put(canvas, rx, (u32) 0, (u32) 45, delPen);
+            (fn) DifferenceHeaderBar.drawUint(canvas, rx + (u32) 1, self.totalRemoved, delPen);
+        }
+
+        deconstruct(topPen);
+        deconstruct(brandPen);
+        deconstruct(addPen);
+        deconstruct(delPen);
+        self.dirty = false;
+    }
+
+    /**
+     * Header bar does not consume input.
+     *
+     * @param self header bar handle
+     * @param inp  decoded input event
+     * @return false
+     */
+    bool onInput(self, TerminalInput inp) {
+        if (TerminalInput.getKind(inp) == (u8) 0) {
+            return false;
+        }
+        return false;
+    }
+
+    /**
+     * No-op close (no owned heap buffers).
+     *
+     * @param self header bar handle
+     */
+    fn close(self) {
+        self.visible = false;
+    }
+}
