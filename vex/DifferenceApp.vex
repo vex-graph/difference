@@ -1,0 +1,630 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package difference.vex
+
+#import core.lang.Console
+#import core.primitive.Array
+#import vex.tui.TerminalApp
+#import vex.tui.TerminalDiffPanel
+#import vex.tui.TerminalFrame
+#import vex.tui.TerminalInput
+#import vex.tui.TerminalPanel
+#import vex.tui.TerminalScrollPanel
+#import vex.tui.TerminalTypewriter
+#import difference.vex.DifferenceCard
+#import difference.vex.DifferenceFooterBar
+#import difference.vex.DifferenceHeaderBar
+#import difference.vex.DifferenceOverlay
+
+
+/**
+ * Interactive Vex TUI diff feed application (`difference` built on `vex.tui`).
+ *
+ * Matches the full-width collapsible feed layout of C23 `difference`:
+ * - Top bar (`DifferenceHeaderBar`): royal-blue ` Difference ` pill + cumulative
+ *   files, modifications, and `+added -removed` counts.
+ * - Scrollable feed (`TerminalScrollPanel` of `DifferenceCard`s): aligned `#N`,
+ *   coloured event pills (`MOVED`, `NEW`, `EDIT`, `DELETED`), slash-prefixed
+ *   paths, file sizes, right-aligned `+A -R`, and `HH:MM:SS` timestamps.
+ *   Press `Enter`, `Space`, or click any row to expand its inline
+ *   `TerminalDiffPanel` right underneath.
+ * - Bottom bar (`DifferenceFooterBar`): watched path on the left and clickable
+ *   `Help  ? ` and `Settings  ctrl + o ` keycap hints on the right.
+ *
+ * How it works:
+ * Subclasses `abstract class TerminalApp` and composes the Darling-style
+ * widget tree inside `onMount`: `DifferenceOverlay` -> `TerminalPanel` ->
+ * (`DifferenceHeaderBar`, `TerminalScrollPanel` -> `DifferenceCard`[],
+ * `DifferenceFooterBar`).
+ *
+ * Memory, Ownership & `#hotcode`:
+ * `TerminalFrame` owns the root `DifferenceOverlay` (and transitively the
+ * entire widget tree including all `DifferenceCard`s); `DifferenceApp` keeps
+ * a borrowed `cards` slice for O(1) selection and expand/collapse updates and
+ * frees that slice inside `close(self)`.
+ *
+ * Scope and Limitations:
+ * - Pre-populates 18 realistic edit cards with real LCS diffs computed by
+ *   `DiffEngine` so you can immediately scroll, expand/collapse, toggle layout
+ *   modes, and explore Help/Settings modals.
+ *
+ * Example:
+ * ```zsh
+ * vexc run /Users/vexgraph/~v/worktree/vex/difference/vex/DifferenceApp.vex
+ * ```
+ *
+ * @field overlay        borrowed root `DifferenceOverlay`
+ * @field header         borrowed `DifferenceHeaderBar`
+ * @field feed           borrowed `TerminalScrollPanel`
+ * @field footer         borrowed `DifferenceFooterBar`
+ * @field cards          borrowed slice of `DifferenceCard` handles
+ * @field cardCount      number of populated edit cards
+ * @field selectedIdx    0-based active cursor row in `cards`
+ * @field collapseMode   global collapse mode flag (default true)
+ * @field layoutMode     shared diff layout (`0` = AUTO, `1` = UNIFIED, `2` = SPLIT)
+ * @field settingsCursor active row in Settings modal (`0`..`2`)
+ * @field closed         idempotent close guard
+ * @see vex.tui.TerminalApp
+ * @see vex.tui.TerminalScrollPanel
+ * @see difference.vex.DifferenceCard
+ */
+class DifferenceApp : TerminalApp {
+    struct {
+        DifferenceOverlay overlay,
+        DifferenceHeaderBar header,
+        TerminalScrollPanel feed,
+        DifferenceFooterBar footer,
+        DifferenceCard[] cards,
+        bytes cardCount,
+        bytes selectedIdx,
+        bool collapseMode,
+        u8 layoutMode,
+        u8 settingsCursor,
+        bool closed
+    }
+
+    /**
+     * Constructs a `DifferenceApp` sized to the current terminal.
+     */
+    construct() {
+        u32 cols = TerminalTypewriter.cols();
+        u32 rows = TerminalTypewriter.rows();
+        self.frame = TerminalFrame(cols, rows);
+        self.input = TerminalInput();
+        self.running = false;
+        self.pollMs = (i32) 16;
+        self.baseClosed = false;
+        array<DifferenceCard> ca = Array((bytes) 64);
+        self.cards = Array.view(ca);
+        self.cardCount = (bytes) 0;
+        self.selectedIdx = (bytes) 0;
+        self.collapseMode = true;
+        self.layoutMode = (u8) 0;
+        self.settingsCursor = (u8) 0;
+        self.closed = false;
+    }
+
+    /**
+     * Adds one edit card into `self.feed` and records its borrowed handle in
+     * `self.cards`.
+     *
+     * @param self      app handle
+     * @param kind      event kind (`0` EDIT, `1` NEW, `2` MOVED, `3` DELETED)
+     * @param pathText  slash-prefixed file path
+     * @param sizeText  formatted byte size
+     * @param timeText  `HH:MM:SS` timestamp
+     * @param oldText   previous text
+     * @param newText   updated text
+     */
+    private fn pushCard(self, u8 kind, string pathText, string sizeText,
+                        string timeText, string oldText, string newText) {
+        DifferenceCard[] cs = self.cards;
+        bytes idx = self.cardCount;
+        if (idx >= cs.len) {
+            return;
+        }
+        u32 seq = (u32) (idx + (bytes) 1);
+        DifferenceCard card = DifferenceCard(seq, kind, pathText, sizeText, timeText, oldText, newText);
+        if (TerminalScrollPanel.addChild(self.feed, card)) {
+            cs[idx] = card;
+            self.cardCount = idx + (bytes) 1;
+        } else {
+            DifferenceCard.close(card);
+            deconstruct(card);
+        }
+    }
+
+    /**
+     * Aligns numeric columns across all cards and updates the top header bar
+     * with cumulative totals.
+     *
+     * @param self app handle
+     */
+    private fn refreshMetrics(self) {
+        DifferenceCard[] cs = self.cards;
+        bytes n = self.cardCount;
+        if (cs.len < n) {
+            return;
+        }
+        u32 maxAdd = (u32) 0;
+        u32 maxDel = (u32) 0;
+        u32 totAdd = (u32) 0;
+        u32 totDel = (u32) 0;
+        for (bytes i = (bytes) 0; i < n; i++) {
+            u32 a = DifferenceCard.getAdded(cs[i]);
+            u32 r = DifferenceCard.getRemoved(cs[i]);
+            totAdd = totAdd + a;
+            totDel = totDel + r;
+            if (a > maxAdd) { maxAdd = a; }
+            if (r > maxDel) { maxDel = r; }
+        }
+        u32 seqD = DifferenceCard.digitCount((u32) n);
+        u32 addD = DifferenceCard.digitCount(maxAdd);
+        u32 delD = DifferenceCard.digitCount(maxDel);
+        for (bytes i = (bytes) 0; i < n; i++) {
+            DifferenceCard.setColumnWidths(cs[i], seqD, addD, delD);
+            DifferenceCard.setSelected(cs[i], i == self.selectedIdx);
+        }
+        DifferenceHeaderBar.setStats(self.header, (u32) 1503, (u32) n, totAdd, totDel);
+    }
+
+    /**
+     * Moves the active cursor row up or down and keeps it inside the scroll
+     * viewport.
+     *
+     * @param self  app handle
+     * @param delta signed row step (`-1` or `+1`)
+     */
+    private fn moveSelection(self, i32 delta) {
+        DifferenceCard[] cs = self.cards;
+        bytes n = self.cardCount;
+        if (n == (bytes) 0 || cs.len < n) {
+            return;
+        }
+        bytes cur = self.selectedIdx;
+        if (delta < (i32) 0) {
+            if (cur > (bytes) 0) {
+                cur = cur - (bytes) 1;
+            }
+            TerminalScrollPanel.setFollowTail(self.feed, false);
+        } else if (delta > (i32) 0) {
+            if (cur + (bytes) 1 < n) {
+                cur = cur + (bytes) 1;
+            }
+        }
+        if (self.selectedIdx < n) {
+            DifferenceCard.setSelected(cs[self.selectedIdx], false);
+        }
+        self.selectedIdx = cur;
+        if (cur < n) {
+            DifferenceCard.setSelected(cs[cur], true);
+        }
+        TerminalScrollPanel.ensureChildVisible(self.feed, cur);
+    }
+
+    /**
+     * Toggles inline diff expansion for card `index`.
+     *
+     * @param self  app handle
+     * @param index 0-based card index
+     */
+    private fn toggleCard(self, bytes index) {
+        DifferenceCard[] cs = self.cards;
+        bytes n = self.cardCount;
+        if (index >= n || cs.len < n) {
+            return;
+        }
+        bool next = !DifferenceCard.isExpanded(cs[index]);
+        DifferenceCard.setExpanded(cs[index], next);
+        TerminalScrollPanel.setFollowTail(self.feed, false);
+        TerminalScrollPanel.ensureChildVisible(self.feed, index);
+    }
+
+    /**
+     * Toggles global collapse mode across every card in the feed.
+     *
+     * @param self app handle
+     */
+    private fn toggleCollapseAll(self) {
+        self.collapseMode = !self.collapseMode;
+        DifferenceCard[] cs = self.cards;
+        bytes n = self.cardCount;
+        if (cs.len >= n) {
+            for (bytes i = (bytes) 0; i < n; i++) {
+                DifferenceCard.setExpanded(cs[i], !self.collapseMode);
+            }
+        }
+        DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
+                                       self.layoutMode, TerminalScrollPanel.isFollowTail(self.feed));
+    }
+
+    /**
+     * Cycles diff layout (`AUTO` -> `SPLIT` -> `UNIFIED`) across all cards.
+     *
+     * @param self app handle
+     */
+    private fn cycleLayoutAll(self) {
+        u8 next = self.layoutMode == (u8) 0 ? (u8) 2 : (self.layoutMode == (u8) 2 ? (u8) 1 : (u8) 0);
+        self.layoutMode = next;
+        DifferenceCard[] cs = self.cards;
+        bytes n = self.cardCount;
+        if (cs.len >= n) {
+            for (bytes i = (bytes) 0; i < n; i++) {
+                TerminalDiffPanel.setLayoutMode(DifferenceCard.getDiffPanel(cs[i]), next);
+            }
+        }
+        DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
+                                       self.layoutMode, TerminalScrollPanel.isFollowTail(self.feed));
+    }
+
+    /**
+     * Shifts horizontal scroll (`scrollX`) across all inline diff panels.
+     *
+     * @param self  app handle
+     * @param delta signed column delta (`0` resets to 0)
+     */
+    private fn panHorizontal(self, i32 delta) {
+        DifferenceCard[] cs = self.cards;
+        bytes n = self.cardCount;
+        if (cs.len < n) {
+            return;
+        }
+        for (bytes i = (bytes) 0; i < n; i++) {
+            TerminalDiffPanel dp = DifferenceCard.getDiffPanel(cs[i]);
+            if (delta == (i32) 0) {
+                TerminalDiffPanel.setScrollX(dp, (bytes) 0);
+            } else if (delta < (i32) 0) {
+                bytes cur = TerminalDiffPanel.getScrollX(dp);
+                bytes step = (bytes) (-delta);
+                TerminalDiffPanel.setScrollX(dp, cur > step ? cur - step : (bytes) 0);
+            } else {
+                TerminalDiffPanel.setScrollX(dp, TerminalDiffPanel.getScrollX(dp) + (bytes) delta);
+            }
+        }
+    }
+
+    /**
+     * Sets active modal overlay (`0` none, `1` help, `2` settings) and updates
+     * footer button highlight.
+     *
+     * @param self app handle
+     * @param mode overlay mode
+     */
+    private fn setOverlayMode(self, u8 mode) {
+        DifferenceOverlay.setMode(self.overlay, mode);
+        DifferenceFooterBar.setActiveOverlay(self.footer, mode);
+        DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
+                                       self.layoutMode, TerminalScrollPanel.isFollowTail(self.feed));
+    }
+
+    /**
+     * Builds the exact `difference` layout tree and populates the feed.
+     *
+     * @param self  app handle
+     * @param frame root terminal frame
+     */
+    fn onMount(self, TerminalFrame frame) {
+        TerminalPanel root = TerminalPanel();
+        DifferenceHeaderBar hdr = DifferenceHeaderBar((u32) 1503, (u32) 0, (u32) 0, (u32) 0);
+        TerminalScrollPanel sp = TerminalScrollPanel((bytes) 64);
+        DifferenceFooterBar foot = DifferenceFooterBar("/Users/vexgraph/~vexlang");
+
+        self.header = hdr;
+        self.feed = sp;
+        self.footer = foot;
+
+        u8 m = DifferenceCard.kindMoved();
+        u8 n = DifferenceCard.kindNew();
+        u8 e = DifferenceCard.kindEdit();
+        u8 d = DifferenceCard.kindDeleted();
+
+        DifferenceApp.pushCard(self, e, "/language/compiler/c23/overseer/overseer.h", "8.77 KB", "14:05:17",
+            "typedef struct VexOverseer {\n    bool strict;\n} VexOverseer;",
+            "typedef struct VexOverseer {\n    bool strict;\n    bool allowAbstract;\n    bool emitForwardHandles;\n} VexOverseer;");
+        DifferenceApp.pushCard(self, e, "/core/primitive/Annotation.vex", "15.29 KB", "14:06:06",
+            "class Annotation {\n    string name;\n}",
+            "class Annotation {\n    string name;\n    string payload;\n    bool inherited;\n}");
+        DifferenceApp.pushCard(self, e, "/language/compiler/c23/cli/cli.c", "66.78 KB", "14:26:08",
+            "int main(int argc, char **argv) {\n    return VexCli_run(argc, argv);\n}",
+            "int main(int argc, char **argv) {\n    VexCli_detectVexHome(exePath);\n    if (isInstall) { return VexCli_runInstall(exePath); }\n    return VexCli_run(argc, argv);\n}");
+        DifferenceApp.pushCard(self, e, "/language/compiler/c23/emit/emit_c.c", "102.87 KB", "14:18:19",
+            "emitIncludes(out, mod);\nemitHandles(out, mod);",
+            "emitForwardHandles(out, mod);\nemitIncludes(out, mod);\nemitClassVtables(out, mod);");
+        DifferenceApp.pushCard(self, e, "/language/compiler/c23/check/check_types.c", "122.33 KB", "14:11:03",
+            "if (cls.isAbstract) {\n    error(\"cannot instantiate\");\n}",
+            "if (cls.isAbstract && isDirectNew) {\n    error(\"cannot instantiate abstract class\");\n}\ncheckAbstractOverrides(cls);");
+        DifferenceApp.pushCard(self, e, "/core/lang/Field.vex", "4.65 KB", "14:19:50",
+            "class Field {\n    string name;\n}",
+            "class Field {\n    string name;\n    string typeName;\n    u32 offset;\n}");
+        DifferenceApp.pushCard(self, e, "/core/lang/Class.vex", "9.75 KB", "14:20:35",
+            "class Class {\n    string name;\n}",
+            "class Class {\n    string name;\n    string parentName;\n    bool isAbstract;\n}");
+        DifferenceApp.pushCard(self, n, "/volatile/vex/tui/TerminalComponent.vex", "6.05 KB", "14:45:08",
+            "",
+            "abstract class TerminalComponent {\n    struct { bool visible, bool dirty, u32 prefWidth, u32 prefHeight }\n    abstract fn paint(self, TerminalCanvas canvas);\n    abstract bool onInput(self, TerminalInput inp);\n    abstract fn close(self);\n}");
+        DifferenceApp.pushCard(self, n, "/volatile/vex/tui/TerminalScrollPanel.vex", "20.40 KB", "14:45:19",
+            "",
+            "class TerminalScrollPanel : TerminalComponent {\n    fn scrollBy(self, i32 dy);\n    fn ensureChildVisible(self, bytes index);\n    fn paint(self, TerminalCanvas canvas);\n}");
+        DifferenceApp.pushCard(self, n, "/volatile/vex/tui/TerminalApp.vex", "9.42 KB", "14:45:27",
+            "",
+            "abstract class TerminalApp {\n    fn run(self);\n    abstract fn onMount(self, TerminalFrame frame);\n    abstract fn onResize(self, u32 width, u32 height);\n    abstract bool onInput(self, TerminalInput inp);\n}");
+        DifferenceApp.pushCard(self, e, "/volatile/vex/tui/TerminalInput.vex", "15.49 KB", "14:45:33",
+            "if (b >= (u8) 32 && b < (u8) 127) { emitChar(b); }",
+            "if (b >= (u8) 1 && b <= (u8) 26) { emitCtrlChar(b + 96); }\nif (b >= (u8) 32 && b < (u8) 127) { emitChar(b); }");
+        DifferenceApp.pushCard(self, e, "/volatile/vex/tui/TerminalCanvas.vex", "17.26 KB", "14:46:47",
+            "fn clear(self, TerminalPen pen) { fill(0, 0, w, h, 32, pen); }",
+            "fn clear(self, TerminalPen pen) { fill(0, 0, w, h, 32, pen); }\nfn box(self, u32 x, u32 y, u32 w, u32 h, TerminalPen pen);");
+        DifferenceApp.pushCard(self, m, "/volatile/vex/tui/TerminalDiffPanel.vex", "32.77 KB", "14:47:16",
+            "u8 layoutMode = (u8) 1;",
+            "u8 layoutMode = (u8) 0;\nu8 resolveLayout(self, u32 viewportWidth);");
+        DifferenceApp.pushCard(self, d, "/volatile/vex/tui/LegacySplitDemo.vex", "2.14 KB", "14:48:02",
+            "class LegacySplitDemo {\n    TerminalSplitPanel split;\n    TerminalListView left;\n}",
+            "");
+
+        DifferenceApp.refreshMetrics(self);
+
+        (fn) TerminalPanel.addFixed(root, hdr, (u32) 1);
+        (fn) TerminalPanel.addFill(root, sp);
+        (fn) TerminalPanel.addFixed(root, foot, (u32) 1);
+
+        DifferenceOverlay ov = DifferenceOverlay(root);
+        self.overlay = ov;
+        TerminalFrame.setRoot(frame, ov);
+    }
+
+    /**
+     * Handles terminal resize notifications.
+     *
+     * @param self   app handle
+     * @param width  new terminal width
+     * @param height new terminal height
+     */
+    fn onResize(self, u32 width, u32 height) {
+        if (width == (u32) 0 || height == (u32) 0) {
+            return;
+        }
+    }
+
+    /**
+     * Routes keyboard and mouse interactions for the feed, inline expand/collapse,
+     * and Help/Settings modal dialogs.
+     *
+     * @param self app handle
+     * @param inp  decoded input event
+     * @return true if the event was handled
+     */
+    bool onInput(self, TerminalInput inp) {
+        u8 kind = TerminalInput.getKind(inp);
+        u8 ovMode = DifferenceOverlay.getMode(self.overlay);
+
+        if (kind == TerminalInput.eventPointer()) {
+            u8 pk = TerminalInput.getPointerKind(inp);
+            if (pk == TerminalInput.pointerPress() && TerminalInput.getButton(inp) == (u8) 1) {
+                u32 mx = TerminalInput.getX(inp);
+                u32 my = TerminalInput.getY(inp);
+                u32 fh = TerminalFrame.getHeight(self.frame);
+                if (fh > (u32) 0 && my == fh - (u32) 1) {
+                    if (DifferenceFooterBar.hitsHelp(self.footer, mx)) {
+                        DifferenceApp.setOverlayMode(self, ovMode == (u8) 1 ? (u8) 0 : (u8) 1);
+                        return true;
+                    }
+                    if (DifferenceFooterBar.hitsSettings(self.footer, mx)) {
+                        DifferenceApp.setOverlayMode(self, ovMode == (u8) 2 ? (u8) 0 : (u8) 2);
+                        return true;
+                    }
+                }
+                if (ovMode != (u8) 0) {
+                    DifferenceApp.setOverlayMode(self, (u8) 0);
+                    return true;
+                }
+                if (my >= (u32) 1 && fh > (u32) 1 && my < fh - (u32) 1) {
+                    bytes hit = TerminalScrollPanel.hitTestChild(self.feed, my - (u32) 1);
+                    if (hit < self.cardCount) {
+                        DifferenceCard[] cs = self.cards;
+                        if (cs.len >= self.cardCount) {
+                            if (self.selectedIdx < self.cardCount) {
+                                DifferenceCard.setSelected(cs[self.selectedIdx], false);
+                            }
+                            self.selectedIdx = hit;
+                            DifferenceCard.setSelected(cs[hit], true);
+                            DifferenceApp.toggleCard(self, hit);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (ovMode == (u8) 0) {
+                if (pk == TerminalInput.pointerWheelLeft()) {
+                    DifferenceApp.panHorizontal(self, (i32) -4);
+                    return true;
+                }
+                if (pk == TerminalInput.pointerWheelRight()) {
+                    DifferenceApp.panHorizontal(self, (i32) 4);
+                    return true;
+                }
+                return TerminalFrame.dispatchInput(self.frame, inp);
+            }
+            return true;
+        }
+
+        if (kind == TerminalInput.eventKey()) {
+            u8 key = TerminalInput.getKey(inp);
+            u32 ch = TerminalInput.getChar(inp);
+            u8 mods = TerminalInput.getMods(inp);
+
+            if (key == TerminalInput.keyCtrlC()) {
+                TerminalApp.quit(self);
+                return true;
+            }
+            if (key == TerminalInput.keyChar() && ch == (u32) 111 && (mods & (u8) 4) != (u8) 0) {
+                DifferenceApp.setOverlayMode(self, ovMode == (u8) 2 ? (u8) 0 : (u8) 2);
+                return true;
+            }
+            if (key == TerminalInput.keyChar() && ch == (u32) 63) {
+                DifferenceApp.setOverlayMode(self, ovMode == (u8) 1 ? (u8) 0 : (u8) 1);
+                return true;
+            }
+            if (key == TerminalInput.keyEscape()) {
+                if (ovMode != (u8) 0) {
+                    DifferenceApp.setOverlayMode(self, (u8) 0);
+                    return true;
+                }
+                return false;
+            }
+            if (key == TerminalInput.keyChar() && (ch == (u32) 113 || ch == (u32) 81) && mods == (u8) 0) {
+                TerminalApp.quit(self);
+                return true;
+            }
+
+            if (ovMode == (u8) 1) {
+                return true;
+            }
+            if (ovMode == (u8) 2) {
+                if (key == TerminalInput.keyDown() || (key == TerminalInput.keyChar() && ch == (u32) 106)) {
+                    self.settingsCursor = (self.settingsCursor + (u8) 1) % (u8) 3;
+                    DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
+                                                   self.layoutMode, TerminalScrollPanel.isFollowTail(self.feed));
+                    return true;
+                }
+                if (key == TerminalInput.keyUp() || (key == TerminalInput.keyChar() && ch == (u32) 107)) {
+                    self.settingsCursor = self.settingsCursor > (u8) 0 ? self.settingsCursor - (u8) 1 : (u8) 2;
+                    DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
+                                                   self.layoutMode, TerminalScrollPanel.isFollowTail(self.feed));
+                    return true;
+                }
+                if (key == TerminalInput.keyEnter() || (key == TerminalInput.keyChar() && ch == (u32) 32)) {
+                    if (self.settingsCursor == (u8) 0) {
+                        DifferenceApp.toggleCollapseAll(self);
+                    } else if (self.settingsCursor == (u8) 1) {
+                        DifferenceApp.cycleLayoutAll(self);
+                    } else {
+                        bool ft = !TerminalScrollPanel.isFollowTail(self.feed);
+                        TerminalScrollPanel.setFollowTail(self.feed, ft);
+                        DifferenceOverlay.syncSettings(self.overlay, self.settingsCursor, self.collapseMode,
+                                                       self.layoutMode, ft);
+                    }
+                    return true;
+                }
+                return true;
+            }
+
+            if (key == TerminalInput.keyDown() || (key == TerminalInput.keyChar() && ch == (u32) 106)) {
+                DifferenceApp.moveSelection(self, (i32) 1);
+                return true;
+            }
+            if (key == TerminalInput.keyUp() || (key == TerminalInput.keyChar() && ch == (u32) 107)) {
+                DifferenceApp.moveSelection(self, (i32) -1);
+                return true;
+            }
+            if (key == TerminalInput.keyEnter() || (key == TerminalInput.keyChar() && ch == (u32) 32)) {
+                DifferenceApp.toggleCard(self, self.selectedIdx);
+                return true;
+            }
+            if (key == TerminalInput.keyChar() && (ch == (u32) 111 || ch == (u32) 79)) {
+                DifferenceApp.toggleCollapseAll(self);
+                return true;
+            }
+            if (key == TerminalInput.keyChar() && (ch == (u32) 115 || ch == (u32) 83)) {
+                DifferenceApp.cycleLayoutAll(self);
+                return true;
+            }
+            if (key == TerminalInput.keyChar() && (ch == (u32) 102 || ch == (u32) 70)) {
+                TerminalScrollPanel.setFollowTail(self.feed, !TerminalScrollPanel.isFollowTail(self.feed));
+                return true;
+            }
+            if (key == TerminalInput.keyLeft() || (key == TerminalInput.keyChar() && ch == (u32) 104)) {
+                DifferenceApp.panHorizontal(self, (i32) -4);
+                return true;
+            }
+            if (key == TerminalInput.keyRight() || (key == TerminalInput.keyChar() && ch == (u32) 108)) {
+                DifferenceApp.panHorizontal(self, (i32) 4);
+                return true;
+            }
+            if (key == TerminalInput.keyChar() && ch == (u32) 48) {
+                DifferenceApp.panHorizontal(self, (i32) 0);
+                return true;
+            }
+            if (key == TerminalInput.keyChar() && ch == (u32) 103) {
+                DifferenceCard[] cs = self.cards;
+                if (self.cardCount > (bytes) 0 && cs.len >= self.cardCount) {
+                    if (self.selectedIdx < cs.len) {
+                        DifferenceCard.setSelected(cs[self.selectedIdx], false);
+                    }
+                    self.selectedIdx = (bytes) 0;
+                    if (cs.len >= (bytes) 1) {
+                        DifferenceCard.setSelected(cs[0], true);
+                    }
+                    TerminalScrollPanel.setFollowTail(self.feed, false);
+                    TerminalScrollPanel.setScrollY(self.feed, (u32) 0);
+                }
+                return true;
+            }
+            if (key == TerminalInput.keyChar() && ch == (u32) 71) {
+                DifferenceCard[] cs = self.cards;
+                if (self.cardCount > (bytes) 0 && cs.len >= self.cardCount) {
+                    if (self.selectedIdx < cs.len) {
+                        DifferenceCard.setSelected(cs[self.selectedIdx], false);
+                    }
+                    bytes last = self.cardCount - (bytes) 1;
+                    self.selectedIdx = last;
+                    if (last < cs.len) {
+                        DifferenceCard.setSelected(cs[last], true);
+                    }
+                    TerminalScrollPanel.setFollowTail(self.feed, true);
+                }
+                return true;
+            }
+            return TerminalFrame.dispatchInput(self.frame, inp);
+        }
+
+        return false;
+    }
+
+    /**
+     * Releases borrowed card slice and terminal frame resources (idempotent).
+     *
+     * @param self app handle
+     */
+    fn close(self) {
+        if (self.closed) {
+            return;
+        }
+        self.closed = true;
+        deconstruct(self.cards);
+        TerminalApp.closeBase(self);
+    }
+
+    /**
+     * Launches the interactive Vex `difference` TUI app.
+     *
+     * @return 0 on clean exit
+     */
+    i32 main() {
+        DifferenceApp app = DifferenceApp();
+        TerminalApp base = app;
+        TerminalApp.run(base);
+        if (!TerminalTypewriter.isInteractive()) {
+            Console.print("difference (vex.tui): mounted ", app.cardCount, " edit cards");
+        }
+        DifferenceApp.close(app);
+        deconstruct(app);
+        return 0;
+    }
+}

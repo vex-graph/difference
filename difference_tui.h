@@ -152,6 +152,6 @@ bool DifferenceTui_resize(DifferenceTui *tui, bytes width, bytes height);
 fn DifferenceTui_renderFrame(DifferenceTui *tui);
 fn DifferenceTui_handleInputByte(DifferenceTui *tui, i32 byte);
 fn DifferenceTui_handleKeySeq(DifferenceTui *tui, string seq, bytes len);
-i32 DifferenceTui_run(DifferenceTui *tui, FileEventWatcher *watcher);
+i32 DifferenceTui_run(DifferenceTui *tui, FileEventWatcher watcher);
 
 #endif
